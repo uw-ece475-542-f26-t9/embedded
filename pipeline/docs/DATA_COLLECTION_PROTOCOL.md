@@ -17,17 +17,18 @@ We do **not** claim it "prevents injury". Injury risk can't be measured directly
   Both are wired to one ESP32-S3 board (the XIAO), which streams to a laptop. The board must run the team firmware built in **capture mode** with the **RATE** command (§11).
 - **The lab kit runs the session, in two scripts:**
   1. `python -m pipeline.cold P01`: the 3 cold max pulls, as soon as the participant arrives and the electrodes are on.
-  2. `python -m pipeline.lab P01`: everything else, in order. It asks for the dumbbell weight at load selection.
+  2. `python -m pipeline.lab P01`: everything else, in order. It asks for the dumbbell weight **in lb** at load selection.
 
-  Ready-made per-person scripts: `pipeline/sessions/P01_1_cold.sh`, `P01_2_session.sh`, and so on.
+  Ready-made per-person scripts: `pipeline/sessions/P01_1_cold.sh`, `P01_2_session.sh`, and so on. From P05 the session script prints a room / camera / wall checklist first.
 
-  The kit names every recording (§3), speaks the cues, plays the metronome, shows a counter for every rest (type `skip` + Enter to end one early), and **checks each recording as soon as it ends**. If it says redo, redo. Sets start only when the operator types `go` + Enter, so a stray Enter can't start one. Ctrl-C during a recording saves what was recorded and stops; rerun the same command to carry on. Full equipment list: §7.
+  The kit names every recording (§3), speaks the cues, plays the metronome, shows a counter for every rest (type `skip` + Enter to end one early), and **checks each recording as soon as it ends**. If it says redo, redo. Sets start only when the operator types `go` + Enter, so a stray Enter can't start one; the `go` prompt is also the camera check. When a rest is over the kit says how late the set is every 15 s until `go`. After each step it asks for an optional one-line note, saved in that recording's `.json`. Ctrl-C during a recording saves what was recorded and stops; rerun the same command to carry on. Full equipment list: §7.
 - **Three roles:**
   - **operator:** runs the laptop;
   - **spotter:** watches form, calls the stop point, and ends the set on pain;
   - **camera:** films the side view.
-- **Stop point:** the first rep showing torso swing, the upper arm drifting forward or away from the side, a partial rep, or a missed metronome beat. Sets 1–2 end there. Full definition in §4; safety rules in §9.
-- **Max pull:** an all-out 3 s pull on a luggage scale, with a strap under the foot and the elbow at a right angle. It measures how much strength is left. It is done 3 times cold, 3 times after the warm-up, and again after every set. **Pull hard from the "Pull!" cue and hold it until "Stop"**: the pull counts from "Pull!" until 1 s after "Stop".
+- **Posture (from P05, 2026-12-01):** sets and pace practice are done standing with the **back and head against a wall**. It removes torso swing as a way to cheat, so the first reps are clean and the stop point comes from fatigue (P01–P03 swung from rep 1).
+- **Stop point:** the first rep showing torso swing (coming off the wall), the upper arm drifting forward or away from the side, a partial rep, or a missed metronome beat. Sets 1–2 end there. Full definition in §4; safety rules in §9.
+- **Max pull:** an all-out **5 s** pull on a luggage scale (3 s up to P04), with a strap under the foot and the elbow at a right angle. It measures how much strength is left. It is done 3 times cold, 3 times after the warm-up, and again after every set. The kit counts in ("three, two, one, Pull!") so they pull on the word, and calls "Harder! Keep pulling!" midway. **Pull hard from "Pull!" and hold it until "Stop"**: the pull counts from "Pull!" until 1 s after "Stop". After each pull the operator presses Enter to keep it, `r` to redo it (pulls before set 1 only, after the 60 s rest) or `x` if it doesn't count (with the reason).
 
 **Setup (15 min)**
 1. **Electrode placement (right arm):** measure from the elbow crease to the shoulder tip. Centre both electrodes ⅓ of that distance above the crease, along the muscle (the MID–END line runs parallel to the biceps), MID toward the shoulder and END toward the elbow. Put the reference electrode on bone that doesn't stretch when the arm curls: the bony bump on the outside of the elbow, or the wrist bone. **Not the point of the elbow:** a full curl stretches that skin and peeled the pad on the bench (2026-11-20). **Record the distance in cm.**
@@ -44,22 +45,24 @@ We do **not** claim it "prevents injury". Injury risk can't be measured directly
    - **Before their warm-up, arm fully relaxed:** forearm supported, palm up, hand limp, shoulder dropped. Wait 5 s after settling before starting each recording.
    - **The lab kit records 10 s at the normal rate** (`P01_rest`, also the session's noise baseline), **then switches the board to 8,400 readings/s and records 10 s more** (`P01_rest_alt`), then switches back. It checks each for hum and interference peaks, and compares the two.
    - **Why:** the board has no anti-aliasing filter, so electrical interference from nearby devices can fold into the muscle signal. Real signals appear at the same frequency in both recordings; interference shifts between them.
-   - **It must PASS before continuing.** If it fails, move or unplug nearby devices and redo.
+   - **It must PASS before continuing.** If it fails, move or unplug nearby devices and redo. (P01–P04 all failed it and carried on: don't.)
 
 5. **Their own warm-up:** the participant warms up the right arm the way they normally would. Not recorded; the operator presses Enter when it's done.
-6. **3 warm max pulls** (`P01_pull_warm1` to `P01_pull_warm3`): straight after the warm-up, then 60 s apart, exactly like the cold pulls. The kit asks for each scale peak.
+6. **3 warm max pulls** (`P01_pull_warm1` to `P01_pull_warm3`): straight after the warm-up, then 60 s apart, exactly like the cold pulls. The kit asks for each scale peak. **If warm pull 3 beats every earlier pull by more than 10% on the scale, they're still warming up: the kit adds a 4th** (`P01_pull_warm4`). P01's later pulls reached 116–130% of the pre-set best, so their 100% was too low.
    - **100% = the best of all 6 pulls** (cold and warm), for force (scale) and for EMG loudness separately. The EMG one is the max-effort reference the analysis uses to express muscle activity as a % of max.
    - **Warm-up effect:** best warm pull as a % of best cold pull, for force and EMG (the report shows the EMG one).
    - **If any pad is replaced after the pulls, redo all of them:** a new pad changes the signal level.
 7. **Load selection:** the participant picks a dumbbell they could curl about 12–15 times at the metronome pace (60 beats per minute: lift on one beat, lower on the next). Type the weight into the kit when it asks. In the pilot 2.5 kg gave 22 reps: too light.
-8. **Pace practice:** light curls to the metronome, only to learn the speed (it is not the warm-up). The beat keeps going until the operator presses Enter. Then a 2 min rest (counted), and set 1 starts when the operator types `go`.
+8. **Pace practice and form gate:** curls to the metronome, back against the wall, to learn the speed and the form (it is not the warm-up). The operator types a key for each fault seen and the kit says the fix: `s` swing ("Keep your back against the wall"), `d` drift ("Pin your elbow to your side"), `p` partial ("All the way up, all the way down"), `b` missed beat ("Lift on the beat"). **It ends only when the operator types `clean`: 3 clean reps in a row.** Not clean after 2 min: the kit suggests a lighter dumbbell (type its weight in lb). The cues given are saved (`P01_pace.json` and set 1's `.json`). Then a 2 min rest (counted).
+   - **Contact check before every set:** the kit says "relax", then "squeeze the biceps, hard". The squeeze must read at least 3× the resting noise, or the pads aren't reading the muscle: re-seat them and check again. (P01's EMG died mid-set 3 and nobody knew until the analysis.) After each set the kit also warns if the EMG went quiet mid-set, or if the rest ran long.
+   - Set 1 starts when the operator types `go`.
 
 **Sets (about 20 min)**
 
 9. **Set 1** (`P01_set1`). The lab kit speaks each cue:
-   - **"Hold still"** (3 s, arm hanging with the dumbbell).
-   - **Sync mark: "flick your wrist three times"** in view of the camera. **Sharp flicks:** with a dumbbell in hand they come out much weaker than empty-handed. They show up in the wrist IMU as sharp rotations, which lines the phone video up with the sensor data. The kit prints the flick time after each set; if it says not found, flick harder next set (that set is lined up by its first lift instead).
-   - **"Settle", "go", then the metronome:** curl on it, upper arm pinned to the side.
+   - **"Participant 1, set 1. Back against the wall, arm hanging, still."** Saying who and which set puts the name on the video's sound track.
+   - **Sync mark: "flick your wrist three times, then hold still"** in view of the camera. **The kit then waits: nothing happens until the operator presses Enter.** Press it once you've seen three sharp flicks. The kit looks for them in the wrist IMU data received so far: **"Got it"**, or **"Flicks not seen. Flick again, sharper"** (then Enter again). After 3 tries it goes on without them. **Sharp flicks:** with a dumbbell in hand they come out much weaker than empty-handed. They line the phone video up with the sensor data. (Up to P04 the flicks had 1.5 s before the metronome started; 6 of 12 sets had none the IMU could find.)
+   - **"Settle", "three, two, one", then the metronome:** curl on it, upper arm pinned to the side, back on the wall.
    - **Stop when the spotter calls the stop point.** The operator presses **Enter** at that moment; the kit confirms ("End marked at 41 seconds").
 10. **Pull within 10 s** of the set ending (`P01_pull1`). The lab kit starts it automatically 5 s after the set. Strength recovers within minutes, so a late pull understates the fatigue.
 11. **Rest:** 60 s or 180 s, per the order table below. Rest is timed from the end of the set to the start of the next set.
@@ -93,7 +96,7 @@ We do **not** claim it "prevents injury". Injury risk can't be measured directly
 - set 3 failure rep;
 - notes, including anything unusual (a loose cable, a pause, a pain stop).
 
-**Video:** one clip per set, starting before the sync flicks.
+**Video:** one clip per set, **side view, 60 fps**, arm and torso in frame, starting before the kit names the set and running until the weight is racked. (P01 set 2's clip was 10 s long and couldn't be labelled; P02 was filmed at 720p 30 fps.)
 
 **Label sheet:** `recordings/labels.csv`, filled in by the raters (§5).
 
@@ -116,8 +119,8 @@ We do **not** claim it "prevents injury". Injury risk can't be measured directly
 
 ## 5. Labelling
 1. **Two teammates independently mark each set's video** against the 4 signs in §4, without seeing each other's marks or any model output. Each types **times as the video shows them** into `recordings/labels.csv` (make it with `python -m pipeline.labels template recordings/`):
-   - the first of the three sync flicks;
-   - the start of the first lift;
+   - the first of the three sync flicks (from P05: the three right before the kit says "Got it");
+   - the start of the first lift: the **first upward movement, even a half rep** (P02's half reps were skipped at first and had to be relabelled);
    - the start of the first bad rep (the stop point);
    - set 3 only: the rep the participant couldn't complete (failure).
 2. **`python -m pipeline.labels apply recordings/`** finds the flicks in the IMU, moves every video time onto the recording's clock, and writes the labels into each set's `.json`. It reports agreement: **same rep** if the two stop points are under 1 s apart, **within one rep** if under 3 s. Two raters within one rep → the label is their mean. **More than one rep apart → settle it by discussion and add a row with rater `agreed`**; until then the set stays unlabelled and isn't scored.
@@ -195,6 +198,10 @@ The pipeline is in `pipeline/` (plan: `docs/PIPELINE_PLAN.md`; features: `FEATUR
 | Metronome kept (2026-11-17) | Steady speed keeps EMG comparable and makes seconds equal reps; the demo uses it too. Cost: realism and a stronger clock shortcut (the varied rest counters it) |
 | Labels in seconds, never rep numbers | Nothing counts reps, so the model can't learn "rep 12 = stop"; warnings at 4 s / 2 s = 2 / 1 reps at the pace |
 | Warnings: false alarms ≤ 1 in 3 sets (later sets weighted), then fewest misses | A miss breaks the claim; later sets are where the person is most tired |
+| Back against a wall for sets (from P05, 2026-12-01) | P01–P03 cheated with swing and drift from rep 1, so stop points came at reps 1–6 and the baseline reps were already bad. Costs comparability with P01–P04 (swing can't happen) |
+| Form gate in pace practice (2026-12-01) | Only clean starters give a clean baseline and a stop point that comes from fatigue |
+| Flicks as their own step, accepted by the kit (2026-12-01) | 6 of 12 sets lost the flicks when the metronome started 2 s after the cue; first-lift sync is less exact and broke on half reps |
+| 5 s pulls with a count-in (2026-12-01) | Every pull started about 1 s after "Pull!" (listening lag) and P01's weren't all-out |
 | The pilot checks the setup, it doesn't tune | One person can't be left out, so it can't tune honestly; knobs keep their defaults and the sweep runs nested on the 8 |
 
 ## 11. Before the first session
