@@ -15,6 +15,9 @@
 //   4. Angle = between "hanging" and the current "down": 0 hanging, ~135 at the top of a curl.
 //      Twisting the forearm (the sync flicks) turns about "hanging", so it doesn't change the angle.
 //   5. Rate = backward difference (past samples only); lifting / lowering beyond +-MOVE_DPS.
+//   6. Shake = the gyro through the tremor band-pass (TREMOR_SOS, each axis), its magnitude. Run from
+//      the very first sample (the filter's memory carries over), kept with "down" so the backfilled
+//      samples carry it too. The lift detector averages it over each lift (#22 tremor).
 //
 // Samples come out through a callback, in order: none until hanging is fixed, then the backfill in
 // one burst, then one per update.
@@ -36,11 +39,12 @@ struct AngleSample {
   float angleDeg;    // forearm angle from hanging
   float rateDps;     // how fast it changes, + = rising
   int8_t direction;  // +1 lifting, -1 lowering, 0 neither
+  float shakeDps;    // gyro magnitude in the tremor band
 };
 
 class ForearmAngle {
  public:
-  // "Down" is kept from the stillest moment until hanging is fixed: up to 60 s at 50 Hz (72 KB; make
+  // "Down" is kept from the stillest moment until hanging is fixed: up to 60 s at 50 Hz (~96 KB; make
   // the object static or global, not a local).
   // If hanging still isn't fixed by then, the oldest samples go and overflowed() says so (the
   // pipeline would have kept them all, so the two could then differ).
@@ -58,6 +62,8 @@ class ForearmAngle {
     histStart_ = histCount_ = 0;
     for (int k = 0; k < 3; k++) down_[k] = up_[k] = 0;
     for (int j = 0; j < N; j++) score_[j] = 0;
+    for (int k = 0; k < model_v1::TREMOR_SECTIONS; k++)
+      for (int ax = 0; ax < 3; ax++) z_[k][ax][0] = z_[k][ax][1] = 0;
   }
 
   // One IMU sample: t in s, a in g, w in deg/s. emit(const AngleSample &) is called for every
@@ -79,10 +85,11 @@ class ForearmAngle {
       normalize(down_);
     }
     tPrev_ = t;
-    if (known_) return emitOne(i, t, down_, emit);
+    const float shake = tremor(w);
+    if (known_) return emitOne(i, t, down_, shake, emit);
 
     // Still searching for "hanging": keep "down" and the stillness score.
-    push(i, t, down_);
+    push(i, t, down_, shake);
     const float amag = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
     score_[i % N] = sqrt((double)w[0] * w[0] + (double)w[1] * w[1] + (double)w[2] * w[2]) +
                     model_v1::ANGLE_SHOVE_DPS_PER_G * fabs((double)amag - 1.0);
@@ -104,7 +111,7 @@ class ForearmAngle {
       int out = 0;
       for (uint32_t j = 0; j < histCount_; j++) {
         const Hist &h = hist_[(histStart_ + j) % HISTORY];
-        out += emitOne(h.index, h.t, h.d, emit);
+        out += emitOne(h.index, h.t, h.d, h.shake, emit);
       }
       histCount_ = 0;
       return out;
@@ -123,7 +130,27 @@ class ForearmAngle {
     double t;
     uint32_t index;
     float d[3];
+    float shake;
   };
+
+  // The tremor band-pass on each gyro axis (scipy sosfilt: direct form II transposed, state in
+  // double), then the magnitude over the three axes.
+  float tremor(const float w[3]) {
+    double m2 = 0;
+    for (int ax = 0; ax < 3; ax++) {
+      double x = w[ax];
+      for (int k = 0; k < model_v1::TREMOR_SECTIONS; k++) {
+        const float *c = model_v1::TREMOR_SOS[k];  // b0 b1 b2 a0 a1 a2 (a0 = 1)
+        double *z = z_[k][ax];
+        const double y = c[0] * x + z[0];
+        z[0] = c[1] * x - c[4] * y + z[1];
+        z[1] = c[2] * x - c[5] * y;
+        x = y;
+      }
+      m2 += x * x;
+    }
+    return (float)sqrt(m2);
+  }
 
   static void normalize(float v[3]) {
     const float m = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
@@ -140,8 +167,8 @@ class ForearmAngle {
   }
 
   template <class Emit>
-  int emitOne(uint32_t index, double t, const float d[3], Emit &&emit) {
-    AngleSample s{index, t, angleTo(d), 0.0f, 0};
+  int emitOne(uint32_t index, double t, const float d[3], float shake, Emit &&emit) {
+    AngleSample s{index, t, angleTo(d), 0.0f, 0, shake};
     if (haveLast_) {
       const double dt = t - lastT_;
       s.rateDps = dt > 0 ? (float)((s.angleDeg - lastAngle_) / dt) : lastRate_;  // same IMU stamp twice: keep the speed
@@ -155,7 +182,7 @@ class ForearmAngle {
     return 1;
   }
 
-  void push(uint32_t index, double t, const float d[3]) {
+  void push(uint32_t index, double t, const float d[3], float shake) {
     if (histCount_ == HISTORY) {  // full: drop the oldest
       histStart_ = (histStart_ + 1) % HISTORY;
       histCount_--;
@@ -165,6 +192,7 @@ class ForearmAngle {
     h.index = index;
     h.t = t;
     for (int k = 0; k < 3; k++) h.d[k] = d[k];
+    h.shake = shake;
     histCount_++;
   }
 
@@ -196,6 +224,7 @@ class ForearmAngle {
   float down_[3] = {0, 0, 0};
   double tPrev_ = 0;
   double score_[N] = {};
+  double z_[model_v1::TREMOR_SECTIONS][3][2] = {};
   int32_t best_ = -1;
   double bestMean_ = 0;
   float up_[3] = {0, 0, 0};

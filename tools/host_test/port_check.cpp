@@ -7,7 +7,8 @@
 // code, and compares with that stage's reference file. One line per stage and set: the worst
 // difference and PASS / FAIL. Fix the first stage that fails before looking at later ones.
 //
-// Stages so far: angle.
+// Stages so far: angle, lifts. Plus synthetic lift cases (tools/host_test/cases, from the same export)
+// for paths real sets hardly reach: a hold at the top, stalls, a recording ending mid-hold.
 
 #include <math.h>
 #include <stdio.h>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include "../../firmware/fatigue_sensor/forearm_angle.h"
+#include "../../firmware/fatigue_sensor/lift_detector.h"
 
 using Table = std::map<std::string, std::vector<double>>;
 
@@ -59,23 +61,42 @@ static double jsonNumber(const std::string &path, const std::string &key) {
   return strtod(rest.c_str(), nullptr);
 }
 
-static angle_v1::ForearmAngle angleStage;  // 72 KB: static, as on the board
+static angle_v1::ForearmAngle angleStage;  // ~96 KB: static, as on the board
+static lift_v1::LiftDetector liftStage;
 
-// ---- stage 1: forearm angle
-static bool checkAngle(const std::string &dir, const std::string &name) {
-  Table in = readCsv(dir + "/0_imu.csv"), ref = readCsv(dir + "/2_angle.csv");
+// The firmware's stages run on one set's inputs, in order, as on the board.
+struct Run {
+  std::vector<angle_v1::AngleSample> angle;
+  std::vector<bool> have;
+  std::vector<lift_v1::Lift> lifts;
+};
+
+static Run runFirmware(const std::string &dir) {
+  Table in = readCsv(dir + "/0_imu.csv");
   const size_t n = in["t_s"].size();
-  std::vector<angle_v1::AngleSample> got(n);
-  std::vector<bool> have(n, false);
+  Run r{std::vector<angle_v1::AngleSample>(n), std::vector<bool>(n, false), {}};
   angleStage.begin();
+  liftStage.begin();
+  auto onLift = [&](const lift_v1::Lift &lf) { r.lifts.push_back(lf); };
   for (size_t i = 0; i < n; i++) {
     const float a[3] = {(float)in["ax_g"][i], (float)in["ay_g"][i], (float)in["az_g"][i]};
     const float w[3] = {(float)in["gx_dps"][i], (float)in["gy_dps"][i], (float)in["gz_dps"][i]};
     angleStage.update(in["t_s"][i], a, w, [&](const angle_v1::AngleSample &s) {
-      got[s.index] = s;
-      have[s.index] = true;
+      r.angle[s.index] = s;
+      r.have[s.index] = true;
+      liftStage.add(s, onLift);
     });
   }
+  liftStage.flush(onLift);
+  return r;
+}
+
+// ---- stage 1: forearm angle
+static bool checkAngle(const std::string &dir, const std::string &name, const Run &run) {
+  Table ref = readCsv(dir + "/2_angle.csv");
+  const size_t n = run.angle.size();
+  const std::vector<angle_v1::AngleSample> &got = run.angle;
+  const std::vector<bool> &have = run.have;
   double worstAngle = 0, worstRate = 0;
   size_t compared = 0, dirMismatch = 0, presence = 0;
   for (size_t i = 0; i < n; i++) {
@@ -97,12 +118,50 @@ static bool checkAngle(const std::string &dir, const std::string &name) {
                                               angleStage.hangIndex() == (int32_t)refIndex;
   const double dirAgree = compared ? 1.0 - (double)dirMismatch / compared : 1.0;
   const bool pass = presence == 0 && sameHang && worstAngle <= 0.1 && dirAgree >= 0.999 && !angleStage.overflowed();
-  printf("angle  %-9s %5zu samples | angle max |diff| %.4f deg | rate max |diff| %.3f deg/s | direction agree %.2f%% | "
+  printf("angle  %-20s %5zu samples | angle max |diff| %.4f deg | rate max |diff| %.3f deg/s | direction agree %.2f%% | "
          "hanging fixed at %.3f s (pipeline %.3f s, window from sample %d vs %.0f)%s%s | %s\n",
          name.c_str(), compared, worstAngle, worstRate, 100 * dirAgree, angleStage.hangKnownT(), refKnown,
          angleStage.hangIndex(), refIndex, presence ? " | samples known in one but not the other: " : "",
          presence ? std::to_string(presence).c_str() : "", pass ? "PASS" : "FAIL");
   return pass;
+}
+
+// ---- stage 2: lifts (what model v1 uses: timing, top angle, peak speed, tremor)
+static bool checkLifts(const std::string &dir, const std::string &name, const Run &run) {
+  Table ref = readCsv(dir + "/3_lifts.csv");
+  const size_t nRef = ref["i0"].size(), nGot = run.lifts.size();
+  size_t sameSpan = 0;
+  double worstTop = 0, worstPeak = 0, worstTremor = 0, worstKnown = 0;
+  for (size_t k = 0; k < nRef && k < nGot; k++) {
+    const lift_v1::Lift &g = run.lifts[k];
+    sameSpan += g.i0 == (uint32_t)ref["i0"][k] && g.i1 == (uint32_t)ref["i1"][k];
+    worstKnown = fmax(worstKnown, fabs(g.tTopKnown - ref["t_top_known"][k]));
+    worstTop = fmax(worstTop, fabs(g.topDeg - ref["top_deg"][k]));
+    worstPeak = fmax(worstPeak, fabs(g.peakDps - ref["peak_dps"][k]));
+    worstTremor = fmax(worstTremor, ref["tremor_dps"][k] > 0 ? fabs(g.tremorDps - ref["tremor_dps"][k]) / ref["tremor_dps"][k]
+                                                               : fabs(g.tremorDps));
+  }
+  const bool pass = nRef == nGot && sameSpan == nRef && worstKnown < 1e-6 && worstTop <= 0.1 && worstPeak <= 0.1 &&
+                    worstTremor <= 0.01 && !liftStage.overflowed();
+  printf("lifts  %-20s %2zu lifts (pipeline %zu) | same start/end %zu/%zu | top final max |diff| %.1e s | top %.4f deg | "
+         "peak speed %.4f deg/s | tremor %.3f%% | %s\n",
+         name.c_str(), nGot, nRef, sameSpan, nRef, worstKnown, worstTop, worstPeak, 100 * worstTremor, pass ? "PASS" : "FAIL");
+  return pass;
+}
+
+// A synthetic case: an angle stream straight into the lift detector.
+static Run runCase(const std::string &dir) {
+  Table in = readCsv(dir + "/angle_in.csv");
+  Run r;
+  liftStage.begin();
+  auto onLift = [&](const lift_v1::Lift &lf) { r.lifts.push_back(lf); };
+  for (size_t i = 0; i < in["t_s"].size(); i++) {
+    const angle_v1::AngleSample s{(uint32_t)i, in["t_s"][i], (float)in["angle_deg"][i], (float)in["rate_dps"][i],
+                                  (int8_t)in["direction"][i], 0.0f};
+    liftStage.add(s, onLift);
+  }
+  liftStage.flush(onLift);
+  return r;
 }
 
 int main(int argc, char **argv) {
@@ -114,7 +173,13 @@ int main(int argc, char **argv) {
   for (int k = 1; k < argc; k++) {
     std::string dir = argv[k];
     const std::string name = dir.substr(dir.find_last_of('/') + 1);
-    ok &= checkAngle(dir, name);
+    if (std::ifstream(dir + "/angle_in.csv")) {
+      ok &= checkLifts(dir, name, runCase(dir));
+      continue;
+    }
+    const Run run = runFirmware(dir);
+    ok &= checkAngle(dir, name, run);
+    ok &= checkLifts(dir, name, run);
   }
   return ok ? 0 : 1;
 }
