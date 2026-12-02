@@ -84,6 +84,20 @@ def _knobs(cfg: dict) -> list[str]:
     return out
 
 
+def hang_samples(sets: list, cfg: dict) -> int:
+    """The angle stage's "stillest hang_s" window in IMU samples. The Python sizes it from the
+    recording's median IMU spacing, which the board can't know in advance; the board stamps IMU
+    readings in 8 ms steps, so that median is the same in every recording (24 ms -> 13 samples on
+    2026-11-20). Measured on the training sets and fixed in the header; it refuses if they disagree."""
+    ns = set()
+    for s in sets:
+        d = np.diff(load_session(s.path, cfg).imu_t)
+        ns.add(max(1, int(round(cfg["angle"]["hang_s"] / np.median(d)))))
+    if len(ns) != 1:
+        raise SystemExit(f"hang window differs between training sets: {sorted(ns)} samples")
+    return ns.pop()
+
+
 def header(model: Warned, sets: list, cfg: dict) -> str:
     m: FatigueModel = model.model
     t, reg, pol = m.table, m.reg, model.policy
@@ -116,6 +130,9 @@ def header(model: Warned, sets: list, cfg: dict) -> str:
         "",
         "// ---- front end: config.toml, as run by the pipeline",
         f"constexpr float EMG_HZ = {_f(fs)};",
+        "// The \"stillest hang_s\" window in IMU samples (measured on the training sets: the board's",
+        "// 8 ms IMU stamps make the median spacing 24 ms, not 20).",
+        f"constexpr int ANGLE_HANG_N = {hang_samples(sets, cfg)};",
         *_knobs(cfg),
         "",
         f"// Linear-phase band-pass ({len(taps)} taps, Kaiser): delay (taps-1)/2 samples. scipy.signal.firwin.",
@@ -193,6 +210,12 @@ def ref_set(s, model: Warned, cfg: dict, out: Path) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     m: FatigueModel = model.model
     ses = load_session(s.path, cfg)
+    # Inputs exactly as the pipeline decoded them (times on the EMG clock), so the port is checked
+    # on the algorithm, not on the file parser (the board has its own).
+    pd.DataFrame({"t_s": ses.imu_t, "ax_g": ses.accel[:, 0], "ay_g": ses.accel[:, 1], "az_g": ses.accel[:, 2],
+                  "gx_dps": ses.gyro[:, 0], "gy_dps": ses.gyro[:, 1], "gz_dps": ses.gyro[:, 2]}).to_csv(
+        out / "0_imu.csv", index=False, float_format="%.9g")
+    pd.DataFrame({"emg_mv": ses.emg}).to_csv(out / "0_emg_raw.csv", index=False, float_format="%.9g")
     cl, track = clean_emg(ses, cfg), forearm_angle(ses, cfg)
     cleaner = cleaner_for(s.path, s.participant, cfg)
     t_emg = np.arange(len(cl.emg)) / cl.fs
@@ -200,6 +223,10 @@ def ref_set(s, model: Warned, cfg: dict, out: Path) -> dict:
         out / "1_emg_clean.csv", index=False, float_format="%.6g")
     pd.DataFrame({"t_s": track.t, "angle_deg": track.angle_deg, "rate_dps": track.rate_dps,
                   "direction": track.direction}).to_csv(out / "2_angle.csv", index=False, float_format="%.6g")
+    known = np.flatnonzero(~np.isnan(track.angle_deg))
+    (out / "2_angle_info.json").write_text(json.dumps({
+        "hang_index": int(known[0]) if len(known) else None,     # first sample with an angle (the stillest window)
+        "hang_known_s": None if np.isnan(track.hang_known_s) else float(track.hang_known_s)}, indent=1))
     lifts = find_lifts(track, ses.gyro, cfg)
     pd.DataFrame([asdict(lf) for lf in lifts]).to_csv(out / "3_lifts.csv", index=False, float_format="%.6g")
     passes = find_passes(cl, track, cfg)
@@ -254,9 +281,10 @@ and fix the first stage that differs before looking at later ones):
 
 | file | stage | per |
 |---|---|---|
+| `0_imu.csv`, `0_emg_raw.csv` | the INPUTS, as the pipeline decoded the `.bin`: IMU (s on the EMG clock, g, deg/s) and raw EMG (mV, one row per sample at EMG_HZ) | sample |
 | `0_rest_cleaner.json` | lines dropped and noise spectrum, from the person's rest recording (a calibration step on the device) | person |
 | `1_emg_clean.csv` | band-passed EMG (mV) on the recording's clock, and skipped samples (jolts) | EMG sample |
-| `2_angle.csv` | forearm angle from hanging, its rate, lifting/lowering | IMU sample |
+| `2_angle.csv`, `2_angle_info.json` | forearm angle from hanging (empty = not known), its rate, lifting/lowering; where hanging was found and when it was fixed | IMU sample |
 | `3_lifts.csv` | lifts: start/end, top angle, peak speed, tremor | lift |
 | `4_passes.csv` | passes through each 15 deg angle bin | pass |
 | `5_baseline_bins.csv` | the set's baseline spectrum per bin (first lifts) | bin x frequency |
