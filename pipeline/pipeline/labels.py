@@ -146,9 +146,12 @@ def apply(data_dir: Path, cfg: dict, sheet: Path | list[Path] | None = None) -> 
         elif len(stops) >= 2 and row.get("within_one_rep"):
             src = [r for _, r in raters.iterrows()]
             row["status"] = "mean of raters"
-        elif len(stops) == 1:
+        elif len(raters) == 1:   # a blank stop is a label too: "no stop seen" (the set is censored)
             src = [raters.iloc[0]]
-            row["status"] = "one rater only"
+            row["status"] = "one rater only" + ("" if stops else ", no stop seen")
+        elif not stops:
+            src = [r for _, r in raters.iterrows()]
+            row["status"] = "raters agree: no stop seen"
         else:
             row["status"] = "raters disagree by more than one rep: settle it and add an 'agreed' row"
             report.append(row)

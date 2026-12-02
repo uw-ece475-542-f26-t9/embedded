@@ -458,3 +458,20 @@ def test_sets_without_flicks_line_up_on_the_first_lift_and_raters_have_own_sheet
     assert report.iloc[0].sync == "first lift"
     lab = json.loads((tmp_path / "P01_set1.json").read_text())["labels"]
     assert lab["stop_point_s"] == pytest.approx(truth["stop_point_s"] + 0.2, abs=0.3)
+
+
+def test_a_blank_stop_point_is_kept_as_no_stop_seen(sim, tmp_path):
+    """One rater, all reps clean: the stop point is left blank on purpose. That is a label (the set is
+    censored), not a disagreement: the set still gets its start, and stop_point_s is None."""
+    import pipeline.labels as labels
+    for p in sim.glob("P01_set1*"):
+        (tmp_path / p.name).write_bytes(p.read_bytes())
+    truth = json.loads((sim / "P01_set1_truth.json").read_text())
+    out = template(tmp_path, ("ana",))
+    sheet = pd.read_csv(out)
+    sheet.loc[0, "set_start_video_s"] = truth["set_start_s"] - truth["set_start_s"] + 30.0
+    sheet.to_csv(out, index=False)
+    report = labels.apply(tmp_path, CFG)
+    assert report.iloc[0].status == "one rater only, no stop seen"
+    lab = json.loads((tmp_path / "P01_set1.json").read_text())["labels"]
+    assert lab["stop_point_s"] is None and lab["set_start_s"] is not None
