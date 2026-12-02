@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 from .evaluate import SetData
-from .features import set_features
+from .features import blank_dead_emg, rest_noise, set_features
 from .kalman import filter_rows, fit, specs_from
 
 FEATURE_COLUMNS = {
@@ -65,6 +65,11 @@ def cached_rows(s: SetData, cfg: dict) -> pd.DataFrame:
     return rows
 
 
+def model_rows(s: SetData, cfg: dict) -> pd.DataFrame:
+    """A set's rows as the model sees them: EMG blanked from the first lift with no muscle signal."""
+    return blank_dead_emg(cached_rows(s, cfg), rest_noise(s.path, s.participant, cfg), cfg)
+
+
 # ------------------------------------------------------------------ rows -> table
 
 
@@ -80,7 +85,7 @@ class Table:
         self.filters = sorted({FILTER_OF[f] for f in features if f in FILTER_OF})
 
     def fit(self, train: list[SetData]) -> "Table":
-        raw = [cached_rows(s, self.cfg) for s in train]
+        raw = [model_rows(s, self.cfg) for s in train]
         base = {sp.feature: sp for sp in specs_from(self.cfg)}
         fitted = {name: fit(raw, base[name], self.cfg["kalman"]["q_floor"] if base[name].model == "trend" else 0.0)
                   for name in self.filters}
@@ -91,7 +96,7 @@ class Table:
         return self
 
     def filtered(self, s: SetData) -> pd.DataFrame:
-        rows = filter_rows(cached_rows(s, self.cfg), self.specs)
+        rows = filter_rows(model_rows(s, self.cfg), self.specs)
         rows = rows[~rows.is_baseline].reset_index(drop=True)
         # Lifts after the operator's "end" press (the recorder's tail: racking the weight) aren't part
         # of the set. Found on the board 2026-11-19: a lift in the 2 s tail.
