@@ -357,6 +357,51 @@ def reference(s: Session, cfg: dict, cleaner: SpectrumCleaner | None = None) -> 
     return _reference(passes, cl, cleaner, cfg)
 
 
+# Per-lift columns computed from EMG (blanked when the EMG went dead; the IMU columns stay).
+EMG_COLS = ["emg_ok", "n_bins", "mdf_hz", "rms_mv", "loud_ratio", "mdf_ratio", "mdf_session", "loud_max",
+            "mnf_ratio", "dimitrov_ratio", "lowhigh_ratio", "fatigue_index", "effort_index", "emg_cost",
+            "mdf_lower_ratio"]
+
+
+def dead_lifts(df: pd.DataFrame, floor_mv: float | None, cfg: dict) -> list[int]:
+    """Lift numbers (1-based) whose EMG is under pull_min_ratio x the rest noise: no muscle signal.
+    A curl is a real contraction, so it should never be that quiet (P01 set 3: 1 mV from lift 23)."""
+    if not floor_mv or "rms_mv" not in df:
+        return []
+    low = df.rms_mv < cfg["lab"]["pull_min_ratio"] * floor_mv
+    return [int(i) + 1 for i in np.flatnonzero(low.to_numpy())]
+
+
+def blank_dead_emg(rows: pd.DataFrame, floor_mv: float | None, cfg: dict) -> pd.DataFrame:
+    """From the first lift with no muscle signal on, the EMG columns are missing (NaN): a pad that lost
+    contact doesn't come back mid-set, and its 'features' are noise (P01 set 3: middle pitch 4.8x,
+    loudness 0.01x). Uses only past lifts, so the board can run the same rule live. The Kalman filters
+    then only predict through those lifts, and the model fills them. Rows in lift order."""
+    dead = dead_lifts(rows, floor_mv, cfg)
+    if not dead:
+        return rows
+    rows = rows.copy()
+    cols = [c for c in EMG_COLS if c in rows]
+    rows[cols] = rows[cols].astype(float)
+    rows.iloc[dead[0] - 1:, [rows.columns.get_loc(c) for c in cols]] = np.nan
+    return rows
+
+
+_REST_NOISE: dict = {}
+
+
+def rest_noise(set_path: Path, participant: str, cfg: dict) -> float | None:
+    """The person's resting EMG noise (mV), from their rest recording, if there is one (cached)."""
+    import json
+    rest = Path(set_path).parent / f"{participant}_rest.bin"
+    if not rest.exists():
+        return None
+    key = (str(rest.resolve()), rest.stat().st_mtime, json.dumps(cfg["clean"], sort_keys=True, default=str))
+    if key not in _REST_NOISE:
+        _REST_NOISE[key] = rest_check(load_session(rest, cfg), cfg).noise_mv
+    return _REST_NOISE[key]
+
+
 def set_features(path: str | Path, cfg: dict) -> pd.DataFrame:
     """Rows for one set file, with the person's rest-recording cleaner and, for sets 2-3, set 1's
     reference for #26. Everything used was recorded before this set."""

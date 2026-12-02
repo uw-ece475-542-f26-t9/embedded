@@ -27,6 +27,7 @@ import pandas as pd
 from .clean import alias_check, clean_emg, rest_check
 from .config import ROOT, load_config
 from .lab import COLD_STEPS, MAIN_STEPS, NO_FILE
+from .features import dead_lifts  # noqa: F401  (shared rule; prelim and the kit import it from here too)
 from .load import load_session
 
 FILE_STEPS = [s for s in COLD_STEPS + MAIN_STEPS if s not in NO_FILE]
@@ -115,15 +116,6 @@ def pull_checks(path: Path, s, meta: dict, cfg: dict, floor_mv: float | None) ->
     if meta.get("force_kg") is None:
         rows.append(_row(p, rec, "scale reading", "WARN", "no luggage-scale reading typed"))
     return rows
-
-
-def dead_lifts(df: pd.DataFrame, floor_mv: float | None, cfg: dict) -> list[int]:
-    """Lift numbers (1-based) whose EMG is under pull_min_ratio x the rest noise: no muscle signal.
-    A curl is a real contraction, so it should never be that quiet (P01 set 3: 1 mV from lift 23)."""
-    if not floor_mv:
-        return []
-    low = df.rms_mv < cfg["lab"]["pull_min_ratio"] * floor_mv
-    return [int(i) + 1 for i in np.flatnonzero(low.to_numpy())]
 
 
 def set_checks(path: Path, s, meta: dict, cfg: dict, floor_mv: float | None = None) -> list[dict]:
