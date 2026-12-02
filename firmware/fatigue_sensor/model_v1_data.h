@@ -3,8 +3,8 @@
 // Model v1 for the fatigue wearable: core-v1 features -> Kalman filters -> straight line ->
 // seconds until the stop point -> 2-rep / 1-rep warnings. Every number here comes from the
 // Python pipeline (config.toml and the fit), so the firmware can't drift from it.
-// 2026-12-01 18:05 · commit 88ae64f · feature config c4a631741a7b
-// Exported 2026-12-01 18:05. Trained on 11 labelled sets: P01_set1, P01_set3, P02_set1, P02_set2, P02_set3, P03_set1, P03_set2, P03_set3, P04_set1, P04_set2, P04_set3.
+// 2026-12-01 18:14 · commit 5879019 · feature config c4a631741a7b
+// Exported 2026-12-01 18:14. Trained on 11 labelled sets: P01_set1, P01_set3, P02_set1, P02_set2, P02_set3, P03_set1, P03_set2, P03_set3, P04_set1, P04_set2, P04_set3.
 // Check the port against the reference values (fatigue-data/reference/model-v1).
 
 #pragma once
@@ -14,6 +14,9 @@ namespace model_v1 {
 
 // ---- front end: config.toml, as run by the pipeline
 constexpr float EMG_HZ = 2000.0f;
+// The "stillest hang_s" window in IMU samples (measured on the training sets: the board's
+// 8 ms IMU stamps make the median spacing 24 ms, not 20).
+constexpr int ANGLE_HANG_N = 13;
 // [clean]
 constexpr float CLEAN_BAND_HZ[2] = {20.0f, 450.0f};
 constexpr float CLEAN_FIR_BAND_HZ[2] = {14.0f, 455.0f};

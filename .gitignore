@@ -6,3 +6,6 @@ __pycache__/
 # Capture sessions and analysis output (study data; keep it out of git)
 recordings/
 analysis/
+
+# Host-test build output
+tools/host_test/.build/
