@@ -107,3 +107,16 @@ def test_a_person_fingerprint_feature_is_never_kept():
     assert not r.loc["f0", "kept"] and r.loc["f1", "kept"]
     # the old bootstrap (a person drawn twice treated as two people) passed it in 60% of resamples
     assert r.loc["f0", "bootstrap_share"] < 0.3
+
+
+def test_emg_is_blanked_from_the_first_dead_lift_and_imu_features_stay():
+    import pandas as pd
+    from pipeline.features import EMG_COLS, blank_dead_emg
+    rows = pd.DataFrame({"t_known": [1.0, 3.0, 5.0, 7.0, 9.0], "rms_mv": [40.0, 38.0, 1.0, 35.0, 0.8],
+                         "mdf_ratio": [1.0, 0.95, 4.8, 0.9, 3.0], "loud_ratio": [1.0, 1.1, 0.02, 1.2, 0.01],
+                         "speed_loss": [0.0, 0.05, 0.1, 0.15, 0.2], "emg_ok": [True] * 5})
+    out = blank_dead_emg(rows, floor_mv=3.0, cfg=CFG)          # lift 3 is under 3 x 3 mV: dead from there on
+    assert out.mdf_ratio.iloc[:2].tolist() == [1.0, 0.95] and out.mdf_ratio.iloc[2:].isna().all()
+    assert out.loud_ratio.iloc[2:].isna().all() and out.speed_loss.tolist() == rows.speed_loss.tolist()
+    assert "mdf_ratio" in EMG_COLS and "speed_loss" not in EMG_COLS
+    assert blank_dead_emg(rows, floor_mv=None, cfg=CFG) is rows  # no rest recording: unchanged

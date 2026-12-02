@@ -21,13 +21,11 @@ import pandas as pd
 from scipy.stats import spearmanr
 
 from .config import ROOT, load_config
-from .features import pull_loudness, set_features
+from .features import blank_dead_emg, pull_loudness, set_features
 from .load import load_session
 from .clean import rest_check
 from .quality import dead_lifts
 
-EMG_COLS = ["mdf_hz", "rms_mv", "loud_ratio", "mdf_ratio", "mdf_session", "loud_max", "mnf_ratio",
-            "dimitrov_ratio", "lowhigh_ratio", "fatigue_index", "effort_index", "emg_cost", "mdf_lower_ratio"]
 SIGNALS = {"mdf_ratio": "EMG median freq (x baseline)", "loud_ratio": "EMG loudness (x baseline)",
            "speed_loss": "lift speed loss", "top_change": "top angle change (deg)"}
 
@@ -53,8 +51,7 @@ def set_rows(folder: Path, people: list[str], cfg: dict) -> tuple[pd.DataFrame, 
             rest = folder / f"{p}_rest.bin"
             floor = rest_check(load_session(rest, cfg), cfg).noise_mv if rest.exists() else None
             dead = dead_lifts(df, floor, cfg)
-            if dead:   # no muscle signal from here on: keep the IMU signals, drop the EMG ones
-                df.loc[dead[0] - 1:, EMG_COLS] = np.nan
+            df = blank_dead_emg(df, floor, cfg)   # no muscle signal from here on: keep the IMU signals only
             t0, end = df.t_start.iloc[0], marks.get("end", df.t_end.iloc[-1])
             df["frac"] = (df.t_start - t0) / (end - t0)
             df["person"], df["set"], df["lift"] = p, n, np.arange(1, len(df) + 1)
