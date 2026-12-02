@@ -69,7 +69,11 @@ def find_flicks(rec_path: Path, cfg: dict, min_dps: float | None = None, window_
         elif cue is None:
             min_dps = max(min_dps, 90.0)   # no cue to search from: keep the strict threshold
     peaks, _ = find_peaks(spin, height=min_dps, distance=max(1, int(0.15 * hz)))
-    after = (cue - 0.3) if cue is not None else -np.inf
+    # After a "flick again" (lab kit, P05 on) the flicks to find are the ones after it. The threshold
+    # still comes from the still period before the first cue.
+    retries = [t for t, label in s.markers if label == "flicks_retry"]
+    start = max(retries) if retries else cue
+    after = (start - 0.3) if start is not None else -np.inf
     times = [float(s.imu_t[k]) for k in peaks if after <= s.imu_t[k] < before]
     for i, t0 in enumerate(times):
         if sum(t0 <= t <= t0 + window_s for t in times[i:]) >= 3:

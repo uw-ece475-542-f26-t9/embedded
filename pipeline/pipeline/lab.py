@@ -4,23 +4,30 @@ capture mode (CAPTURE_MODE 1), names it the protocol's way, runs the cues, and c
 Two scripts (DATA_COLLECTION_PROTOCOL.md §2):
 
     python -m pipeline.cold P01                        # 1. the 3 cold max pulls, as soon as they arrive
-    python -m pipeline.lab P01 --weight-kg 10          # 2. everything else, in order
+    python -m pipeline.lab P01 --weight-lb 15          # 2. everything else, in order
     python -m pipeline.lab P01 --only rest             # one step
 
     cold:  pull_base1..3 (60 s apart)
     main:  rest -> rest_alt (aliasing check) -> own_warmup (their own; not recorded) -> pull_warm1..3 (60 s
-           apart) -> pace (metronome practice until Enter; not recorded) -> [2 min] -> set1 -> pull1 -> [rest]
-           -> set2 -> pull2 -> [rest] -> set3 -> pull3 -> pull_recovery
-100% = the best of all 6 max pulls (cold and warm).
-Every rest shows a live counter (spoken at 60/30/10/5 s; type skip + Enter to end it). Sets start only on
-'go' + Enter, so a stray Enter can't start one.
+           apart; a 4th if pull 3 beat the others by >10%) -> pace (metronome practice + form gate, until
+           'clean'; not recorded) -> [2 min] -> contact check -> set1 -> pull1 -> [rest] -> contact check
+           -> set2 -> pull2 -> [rest] -> contact check -> set3 -> pull3 -> pull_recovery
+100% = the best of all the max pulls before set 1 (cold and warm).
+Every rest shows a live counter (spoken at 60/30/10/5 s; type skip + Enter to end it); once it's over the
+kit says how late the set is every 15 s. Sets start only on 'go' + Enter (the prompt is also the camera
+check), so a stray Enter can't start one. After each pull: keep / redo (before set 1) / doesn't count.
+After each step: an optional note, saved in its .json.
 Each recording is <data_dir>/<P01>_<step>.bin (the raw stream, as received) plus .json (who, what,
 cue markers on the recording's clock, empty labels for the video raters).
 
-A set: arm still -> "flick three times" -> settle -> metronome (lift on one beat, lower on the next)
--> the operator presses Enter when the spotter calls the stop point (set 3: Enter at the stop point,
-then Enter again at failure) -> a short tail -> done. The pull after it starts automatically, within
-the protocol's 10 s. Rests between sets are timed from the end of a set, from the rest-order table.
+From P05 (2026-12-01) sets and pace practice are done with the back against the wall, pulls last 5 s
+with a "three, two, one" count-in, and the sync flicks get their own step:
+A set: "Participant 5, set 1" (names the video) -> arm still -> "flick three times" -> the kit waits
+for Enter, then looks for the flicks in what it has received ("Got it", or "flick again") -> settle ->
+"three, two, one" -> metronome (lift on one beat, lower on the next) -> the operator presses Enter when
+the spotter calls the stop point (set 3: Enter at the stop point, then Enter again at failure) -> a
+short tail -> done. The pull after it starts automatically, within the protocol's 10 s. Rests between
+sets are timed from the end of a set, from the rest-order table.
 
 Right after each recording it is loaded and checked: rest recordings get the hum and interference
 check (fix the setup and redo before any set), sets get stream health, the IMU, and how many lifts were
@@ -54,6 +61,7 @@ COLD_STEPS = ["pull_base1", "pull_base2", "pull_base3"]
 MAIN_STEPS = ["rest", "rest_alt", "own_warmup", "pull_warm1", "pull_warm2", "pull_warm3", "pace", "set1", "pull1", "set2", "pull2", "set3", "pull3",
          "pull_recovery"]
 STEPS = COLD_STEPS + MAIN_STEPS
+LB_KG = 0.45359237
 NO_FILE = {"own_warmup": "pull_warm1", "pace": "set1"}   # steps that record nothing: due until this one is recorded
 
 
@@ -171,6 +179,7 @@ class Recorder:
             if len(self.port.read(4096)) < 4096 and self.clock() - t_drain >= 0.1:
                 break
         start, host_start = self.clock(), self.wall()
+        self._pending, self._out = pending, out     # for schedule() and so_far() during the recording
         interrupted = False
         try:
             self._loop(reader, arrivals, enter, base_presses, out, pending, host_marks, start, until, marks)
@@ -214,8 +223,19 @@ class Recorder:
                 return
 
     def note(self, label: str, at: float) -> None:
-        """A cue that also leaves a marker (e.g. when the sync flicks were asked for)."""
+        """A cue that also leaves a marker (e.g. when the sync flicks were asked for). Can be called
+        during a recording too (at = seconds since it started)."""
         self._cue_marks = getattr(self, "_cue_marks", []) + [(at, label)]
+
+    def schedule(self, cues: list[Cue]) -> None:
+        """Add cues during a recording (times in seconds since it started): the set's metronome is
+        only scheduled once the sync flicks have been accepted."""
+        self._pending.extend(cues)
+        self._pending.sort(key=lambda c: c.at_s)
+
+    def so_far(self) -> bytes:
+        """Everything received so far in the current recording (the live flick check reads it)."""
+        return bytes(self._out)
 
 
 # ------------------------------------------------------------------ the protocol steps
@@ -229,13 +249,13 @@ def kind_of(step: str) -> str:
 
 class Session:
     def __init__(self, participant: str, cfg: dict, recorder: Recorder, sound: Sound,
-                 data_dir: Path | None = None, weight_kg: float | None = None,
+                 data_dir: Path | None = None, weight_lb: float | None = None,
                  wait: Callable[[str], None] = lambda prompt: input(prompt)):
         self.p, self.cfg, self.rec, self.sound = participant, cfg, recorder, sound
         self.c = cfg["lab"]
         self.dir = Path(data_dir or ROOT / self.c["data_dir"])
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.weight_kg, self.wait = weight_kg, wait
+        self.weight_lb, self.wait = weight_lb, wait
         self.set_end_host: dict[int, float] = {}
         self.end_host: dict[str, float] = {}   # host time each step finished (rest counters time from it)
         self.checks: dict[str, dict] = {}
@@ -266,8 +286,13 @@ class Session:
                 "labels": {"set_start_s": None, "stop_point_s": None, "failure_s": None}}
         if kind == "set":
             n = int(step[3:])
-            meta.update(set=n, rest_before_s=self.rest_before(n), weight_kg=self.weight_kg,
-                        rest_order=self.c["rest_orders"].get(self.p))
+            meta.update(set=n, rest_before_s=self.rest_before(n), rest_real_s=self.real_rest(n, rec.host_start),
+                        weight_lb=self.weight_lb,
+                        weight_kg=None if self.weight_lb is None else round(self.weight_lb * LB_KG, 2),
+                        posture=self.c["posture"], rest_order=self.c["rest_orders"].get(self.p))
+            pace = self.dir / f"{self.p}_pace.json"
+            if n == 1 and pace.exists():
+                meta["form_gate"] = json.loads(pace.read_text())
         if kind == "pull":
             meta["after_set"] = int(step[4:]) if step[4:].isdigit() else 0
         if rec.interrupted:
@@ -277,6 +302,26 @@ class Session:
         result["interrupted"] = rec.interrupted
         self.checks[step] = result
         return result
+
+    def real_rest(self, n: int, host_start: float) -> float | None:
+        """Seconds from the end of set n-1 to the start of set n (host clock), or None."""
+        prev = self.dir / f"{self.p}_set{n - 1}.json"
+        if n < 2 or not prev.exists():
+            return None
+        pm = json.loads(prev.read_text())
+        return round(host_start - pm["host_start"] - pm["duration_s"], 1)
+
+    def annotate(self, step: str, note: str | None = None, exclude_reason: str | None = None) -> None:
+        """The operator's note / exclusion, straight into the recording's .json (2026-11-20's notes were
+        typed in a text file and merged in by hand the day after)."""
+        side = self.path(step).with_suffix(".json")
+        meta = json.loads(side.read_text())
+        ann = meta.setdefault("annotations", {"source": "operator, during the session"})
+        if note:
+            ann.setdefault("notes", []).append(note)
+        if exclude_reason:
+            ann["exclude"], ann["exclude_reason"] = True, exclude_reason
+        side.write_text(json.dumps(meta, indent=1))
 
     def _rest(self, step: str) -> Recording:
         alt = step == "rest_alt"
@@ -296,45 +341,90 @@ class Session:
 
     def _pull(self, step: str) -> Recording:
         lead, pull = self.c["pull_lead_s"], self.c["pull_s"]
-        cues = [Cue(0.0, lambda: self.sound.say("Elbow at a right angle. Ready.")),
-                Cue(lead, lambda: self.sound.say("Pull!")),
-                Cue(lead + pull, lambda: self.sound.say("Stop. Relax."))]
+        say = lambda text: lambda: self.sound.say(text)  # noqa: E731
+        # "Three, two, one" so they pull on the word, not a second after it (all pulls on 2026-11-20 were
+        # ~1 s late), and a cheer mid-pull (P01's pre-set pulls weren't all-out: later ones reached 116-130%).
+        cues = [Cue(0.0, say("Elbow at a right angle. Ready.")),
+                Cue(lead - 3, say("Three")), Cue(lead - 2, say("Two")), Cue(lead - 1, say("One")),
+                Cue(lead, say("Pull!")),
+                Cue(lead + self.c["pull_cheer_s"], say("Harder! Keep pulling!")),
+                Cue(lead + pull, say("Stop. Relax."))]
         self.rec.note("pull_start", lead)
         self.rec.note("pull_end", lead + pull)
         return self.rec.record(self.path(step), cues, until=lambda t, _: t >= 2 * lead + pull)
 
     def _set(self, step: str) -> Recording:
-        n = int(step[3:])
-        c = self.c
-        go = c["still_s"] + c["sync_s"] + c["settle_s"]
-        cues = [Cue(0.0, lambda: self.sound.say(f"Set {n}. Hold the dumbbell, arm hanging, still.")),
-                Cue(c["still_s"], lambda: self.sound.say("Flick your wrist three times.")),
-                Cue(c["still_s"] + c["sync_s"], lambda: self.sound.say("Settle.")),
-                Cue(go - 0.6, lambda: self.sound.say("Go."))]
+        """Arm still -> "flick three times" -> the kit WAITS: the operator presses Enter after seeing the
+        flicks, and the kit looks for them in what it has received. Found: "Got it", settle, "three, two,
+        one", metronome. Not found: "flick again" (after max_flick_tries it goes on without them).
+        Until 2026-12-01 the flicks had 1.5 s and the metronome started 2 s later: 6 of the first 12 sets
+        had no flicks the IMU could find. Then Enter at the stop point (set 3: and again at failure)."""
+        n, c = int(step[3:]), self.c
         half = c["cadence_s"] / 2
-        cues += [Cue(go + k * half, (lambda up: lambda: self.sound.beat(up))(k % 2 == 0)) for k in range(400)]
+        say = lambda text: lambda: self.sound.say(text)  # noqa: E731
+        who = f"Participant {int(self.p[1:])}" if self.p[1:].isdigit() else self.p   # names the video too
+        cues = [Cue(0.0, say(f"{who}, set {n}. Back against the wall, arm hanging, still.")),
+                Cue(c["still_s"], say("Flick your wrist three times, then hold still."))]
         self.rec.note("sync_cue", c["still_s"])
-        presses_to_end = 2 if n == 3 else 1   # set 3: stop point, then failure
-        labels = ["stop_called", "end"] if n == 3 else ["end"]
-        ended = {}
+        print("  Watch for three sharp wrist flicks, then press Enter.")
+        path, labels, st = self.path(step), [], {"phase": "flicks", "retries": []}
+        numbers = ["One", "Two", "Three", "Four", "Five"][:c["count_in"]][::-1]
 
-        def until(t, presses):
-            if n == 3 and presses >= 1 and "stop" not in ended:
-                ended["stop"] = t
-                self.sound.say(f"Stop point marked at {t:.0f} seconds. Keep going to failure, then Enter.")
-            if presses >= presses_to_end and "t" not in ended:
-                ended["t"] = t
-                self.sound.say(f"End marked at {t:.0f} seconds. Rack the weight." if n < 3 else
-                               f"Failure marked at {t:.0f} seconds. Done. Rack the weight.")
-            return "t" in ended and t >= ended["t"] + c["tail_s"]
+        def start_metronome(now: float) -> None:
+            go = now + c["settle_s"] + c["count_in"] * half
+            more = [Cue(now + 0.8, say("Settle."))]
+            more += [Cue(go - (len(numbers) - i) * half, say(w)) for i, w in enumerate(numbers)]
+            more += [Cue(go + k * half, (lambda up: lambda: self.sound.beat(up))(k % 2 == 0)) for k in range(400)]
+            self.rec.schedule(more)
+            self.rec.note("metronome_start", go)
 
-        self.sound.say("Spotter: call the stop point. Operator: press Enter when it's called"
-                       + (", then again at failure." if n == 3 else "."))
-        rec = self.rec.record(self.path(step), cues, until, marks=lambda t, p: labels)
-        self.set_end_host[n] = time.time()
-        return rec
+        def marks(now: float, presses: int) -> list[str]:
+            while len(labels) < presses:
+                if st["phase"] == "flicks":
+                    found = self.live_flicks(path, st["retries"])
+                    if found is not None or len(st["retries"]) + 1 >= c["max_flick_tries"]:
+                        labels.append("flicks_ok" if found is not None else "flicks_given_up")
+                        self.sound.say("Got it." if found is not None else
+                                       "Going on without the flicks.")
+                        st["phase"] = "set"
+                        start_metronome(now)
+                    else:
+                        labels.append("flicks_retry")
+                        st["retries"].append(now)
+                        self.sound.say("Flicks not seen. Flick again, sharper, then hold still.")
+                elif "end" in st:
+                    labels.append("extra_enter")
+                elif n == 3 and "stop" not in st:
+                    st["stop"] = now
+                    labels.append("stop_called")
+                    self.sound.say(f"Stop point marked at {now:.0f} seconds. Keep going to failure, then Enter.")
+                else:
+                    st["end"] = now
+                    labels.append("end")
+                    self.sound.say(f"End marked at {now:.0f} seconds. Rack the weight." if n < 3 else
+                                   f"Failure marked at {now:.0f} seconds. Done. Rack the weight.")
+            return labels
 
-    # checks right after recording
+        return self.rec.record(path, cues, until=lambda t, _: "end" in st and t >= st["end"] + c["tail_s"],
+                               marks=marks)
+
+    def live_flicks(self, path: Path, retries: list[float]) -> float | None:
+        """The sync flicks in what the set has received so far (same finder as the label import),
+        searched after the last 'flick again'."""
+        from .labels import find_flicks
+        tmp = path.with_name(f".{path.stem}_live.bin")
+        try:
+            tmp.write_bytes(self.rec.so_far())
+            marks = [[self.c["still_s"], "sync_cue"]] + [[t, "flicks_retry"] for t in retries]
+            tmp.with_suffix(".json").write_text(json.dumps({"markers": marks}))
+            return find_flicks(tmp, self.cfg)
+        except Exception as e:   # a parsing hiccup must not stop the set: count it as not seen
+            print(f"  (flick check failed: {e})")
+            return None
+        finally:
+            tmp.unlink(missing_ok=True)
+            tmp.with_suffix(".json").unlink(missing_ok=True)
+
     def check(self, step: str) -> dict:
         s = load_session(self.path(step), self.cfg)
         problems = s.problems(self.cfg)
@@ -367,6 +457,7 @@ class Session:
             out["flicks_s"] = find_flicks(self.path(step), self.cfg)
             if np.isnan(tr.hang_known_s):
                 out["problems"].append("no hanging posture found: was the arm still and hanging at the start?")
+            out["warnings"] = self.set_warnings(step)
         elif kind == "pull":
             from .features import pull_loudness
             out["pull_rms_mv"] = loud = round(pull_loudness(s, self.cfg), 1)
@@ -382,10 +473,35 @@ class Session:
         out["ok"] = not out["problems"]
         return out
 
+    def set_warnings(self, step: str) -> list[str]:
+        """Things to fix before the next set (a set can't be redone): EMG that went quiet mid-set
+        (P01 set 3, 2026-11-20: dead from lift 23, found only in the analysis), and a rest that ran over
+        (P01 set 2 rested 118 s instead of 60, P04 set 2 278 s instead of 60)."""
+        out = []
+        meta = json.loads(self.path(step).with_suffix(".json").read_text())
+        real, want = meta.get("rest_real_s"), meta.get("rest_before_s")
+        if real is not None and want and abs(real - want) > max(15, 0.15 * want):
+            out.append(f"rest was {real:.0f} s, ordered {want} s")
+        if self.path("rest").exists():
+            try:
+                from .features import set_features
+                from .quality import dead_lifts
+                floor = rest_check(load_session(self.path("rest"), self.cfg), self.cfg).noise_mv
+                dead = dead_lifts(set_features(self.path(step), self.cfg), floor, self.cfg)
+                if dead:
+                    out.append(f"EMG went quiet from lift {dead[0]} ({len(dead)} lifts under "
+                               f"{self.c['pull_min_ratio']:g}x the resting noise): re-seat the pads before the next set")
+            except Exception as e:   # the check must never stop a session
+                out.append(f"EMG dropout check failed ({e})")
+        return out
+
     def report(self, result: dict) -> None:
         print(("OK      " if result["ok"] else "REDO    ") + result["summary"])
         for p in result["problems"]:
             print(f"    problem: {p}")
+        for w in result.get("warnings", []):
+            print(f"    WARNING: {w}")
+            self.sound.say_quiet("Warning. " + w.split(":")[0])
         if "rest" in result:
             r = result["rest"]
             print(f"    rest: hum {r['hum_mv']} mV, noise {r['noise_mv']} mV, peaks {[hz for hz, _, _ in r['lines']]}")
@@ -405,7 +521,7 @@ class Session:
         """(seconds, host time the rest started, what it's for) before a step, or None. Rests count from
         the end of the step before: 60 s between max pulls, after their own warm-up, 2 min after pace
         practice, and the participant's rest order between sets."""
-        if step in ("pull_base2", "pull_base3", "pull_warm2", "pull_warm3"):
+        if step in ("pull_base2", "pull_base3", "pull_warm2", "pull_warm3", "pull_warm4"):
             prev, secs, what = step[:-1] + str(int(step[-1]) - 1), self.c["pull_rest_s"], "rest between max pulls"
         elif step == "pull_warm1":
             prev, secs, what = "own_warmup", self.c["warmup_to_pull_s"], "rest after the warm-up"
@@ -459,33 +575,73 @@ class Session:
         self.wait("  Press Enter when the warm-up is done. ")
         self.end_host["own_warmup"] = time.time()
 
-    def pace(self) -> None:
-        """Pace practice before set 1 (not recorded): curls to the same metronome as the sets, only to
-        learn the speed. The beat keeps going until Enter. Asks for the dumbbell weight first if it wasn't
-        given (load selection comes just before this, after the warm pulls)."""
-        while self.weight_kg is None:
-            text = self.wait("  Dumbbell weight for the sets (kg): ").strip().replace(",", ".")
+    def ask_weight(self) -> None:
+        while self.weight_lb is None:
+            text = self.wait("  Dumbbell weight for the sets (lb): ").strip().replace(",", ".")
             try:
-                kg = float(text)
-                if 0 < kg < 100:
-                    self.weight_kg = kg
+                lb = float(text)
+                if 0 < lb < 200:
+                    self.weight_lb = lb
                     continue
             except ValueError:
                 pass
-            print("  (type the dumbbell's weight, e.g. 7.5)")
-        self.sound.say("Pace practice: light curls to the beat. Lift on the high beat, lower on the low one.")
-        stop = threading.Event()
+            print("  (type the dumbbell's weight in pounds, e.g. 15)")
+
+    def pace(self) -> None:
+        """Pace practice and the form gate, before set 1 (not recorded). Back against the wall, curls to
+        the same metronome as the sets. The operator types a key for each fault seen and the kit says
+        the fix; it ends only on 'clean' (3 clean reps in a row). Not clean after form_gate_lighter_s:
+        the kit suggests a lighter dumbbell (type the new weight in lb). Why: on 2026-11-20 only P04 had
+        good form; the others' first reps were already bad, so the stop points came at reps 1-6 and the
+        baseline the features compare against was a bad one. Saved as <P>_pace.json (and in set 1's .json)."""
+        self.ask_weight()
+        cues, names = self.c["form_cues"], {"s": "swing", "d": "drift", "p": "partial", "b": "beat"}
+        self.sound.say("Pace practice. Back and head against the wall, elbow pinned to your side. "
+                       "Lift on the high beat, lower on the low one.")
+        print("  Form gate: type a key + Enter for each fault you see, and the kit says the fix:")
+        for k, text in cues.items():
+            print(f"    {k} = {names.get(k, k)}: \"{text}\"")
+        print("  Type clean + Enter after 3 clean reps in a row (this ends the practice). A number = new weight in lb.")
+        stop, t0 = threading.Event(), time.time()
+        counts = {names.get(k, k): 0 for k in cues}
 
         def beats():
             k, half = 0, self.c["cadence_s"] / 2
             while not stop.wait(half if k else 1.5):   # first beat 1.5 s after the cue
                 self.sound.beat(k % 2 == 0)
                 k += 1
+
+        def lighter():
+            if not stop.wait(self.c["form_gate_lighter_s"]):
+                print("  Not clean yet: try a lighter dumbbell (type its weight in lb), or keep cueing.")
+                self.sound.say_quiet("Not clean yet. Try a lighter dumbbell.")
         threading.Thread(target=beats, daemon=True).start()
+        threading.Thread(target=lighter, daemon=True).start()
+        weights = [self.weight_lb]
         try:
-            self.wait("  Press Enter to stop the metronome (the 2 min rest before set 1 starts then). ")
+            while True:
+                text = self.wait("  fault key, or clean: ").strip().lower().replace(",", ".")
+                if text == "clean":
+                    break
+                if text in cues:
+                    counts[names.get(text, text)] += 1
+                    self.sound.say(cues[text])
+                    continue
+                try:
+                    lb = float(text)
+                    if 0 < lb < 200:
+                        self.weight_lb = lb
+                        weights.append(lb)
+                        print(f"  weight now {lb:g} lb")
+                        continue
+                except ValueError:
+                    pass
+                print(f"  (type one of {', '.join(cues)}, a weight in lb, or clean)")
         finally:
             stop.set()
+        gate = {"cues": counts, "seconds_to_clean": round(time.time() - t0), "weights_lb": weights,
+                "weight_lb": self.weight_lb, "posture": self.c["posture"]}
+        (self.dir / f"{self.p}_pace.json").write_text(json.dumps(gate, indent=1))
         self.end_host["pace"] = time.time()
 
     def ask_force(self, step: str) -> float | None:
@@ -510,14 +666,98 @@ class Session:
         meta_path.write_text(json.dumps(meta, indent=1))
         return kg
 
-    def wait_for_go(self, step: str) -> None:
-        """Sets start only on 'go': a stray Enter (left over from a pull or a rest) must not start one."""
-        while self.wait(f"\n[{self.p}] next: {step}. Type go + Enter to start (Ctrl-C to stop). ").strip().lower() != "go":
-            print("  (not started: type go)")
+    def wait_for_go(self, step: str, late_from: float | None = None) -> None:
+        """Sets start only on 'go': a stray Enter (left over from a pull or a rest) must not start one.
+        The prompt is also the camera check (P01 set 2's video was 10 s long; P02's was 720p 30 fps).
+        late_from: when the rest ended; until 'go' the kit says how late the set is every
+        rest_late_every_s (the countdown used to end silently while the set waited)."""
+        stop = threading.Event()
+        if late_from is not None:
+            def nag():
+                every, k = self.c["rest_late_every_s"], 1
+                while not stop.wait(max(0.0, late_from + k * every - time.time())):
+                    late = time.time() - late_from
+                    print(f"\n  rest over {late:.0f} s ago", flush=True)
+                    self.sound.say_quiet(f"{late:.0f} seconds late")
+                    k += 1
+            threading.Thread(target=nag, daemon=True).start()
+        try:
+            while self.wait(f"\n[{self.p}] next: {step}. Camera recording (side view, 60 fps)? "
+                            "Type go + Enter to start (Ctrl-C to stop). ").strip().lower() != "go":
+                print("  (not started: type go)")
+        finally:
+            stop.set()
+
+    def contact(self, step: str) -> bool:
+        """Before each set: relax, then a hard squeeze. The squeeze must reach pull_min_ratio x the rest
+        recording's noise, or the pads aren't reading the muscle: re-seat and check again ('skip' goes
+        on). Saved as <P>_<set>_contact.bin. Why: P01's EMG died mid-set 3 and nobody knew."""
+        from .features import pull_loudness
+        if not self.path("rest").exists():
+            return True
+        floor = rest_check(load_session(self.path("rest"), self.cfg), self.cfg).noise_mv
+        relax, squeeze = self.c["contact_relax_s"], self.c["contact_squeeze_s"]
+        path = self.dir / f"{self.p}_{step}_contact.bin"
+        while True:
+            say = lambda text: lambda: self.sound.say(text)  # noqa: E731
+            cues = [Cue(0.0, say("Contact check. Relax the arm.")), Cue(relax, say("Squeeze the biceps, hard.")),
+                    Cue(relax + squeeze, say("Relax."))]
+            self.rec.note("pull_start", relax)        # same window as a pull, so pull_loudness reads it
+            self.rec.note("pull_end", relax + squeeze)
+            rec = self.rec.record(path, cues, until=lambda t, _: t >= relax + squeeze + self.c["pull_after_stop_s"] + 0.2)
+            path.with_suffix(".json").write_text(json.dumps(
+                {"participant": self.p, "recording": "contact", "step": f"{step}_contact",
+                 "host_start": rec.host_start, "duration_s": round(rec.duration_s, 2), "markers": rec.markers}, indent=1))
+            loud = pull_loudness(load_session(path, self.cfg), self.cfg)
+            ok = loud >= self.c["pull_min_ratio"] * floor
+            print(f"  contact check: squeeze {loud:.1f} mV, resting noise {floor:.1f} mV: "
+                  + ("OK" if ok else "NOT READING THE MUSCLE"))
+            if ok:
+                return True
+            self.sound.say("The sensor isn't reading the muscle.")
+            if self.wait("  Re-seat the pads, check the cable. Enter = check again, skip = go on anyway: "
+                         ).strip().lower() == "skip":
+                return False
+
+    def keep_pull(self, step: str) -> str:
+        """The operator decides on the spot: keep, redo (pulls before set 1 only: after a set the drop is
+        the point, so a redo later wouldn't measure it), or x = doesn't count (noted in the .json).
+        2026-11-20: P03 pull 2 and P04 warm pull 2 were found not to count only the day after."""
+        pre = not step[4:].isdigit() and step != "pull_recovery"
+        while True:
+            text = self.wait(f"  {step}: Enter = keep" + (", r = redo" if pre else "") + ", x = doesn't count: "
+                             ).strip().lower()
+            if text == "":
+                return "keep"
+            if text == "r" and pre:
+                return "redo"
+            if text == "x":
+                why = self.wait("  Why doesn't it count? ").strip() or "operator: didn't count"
+                self.annotate(step, exclude_reason=why)
+                return "excluded"
+
+    def needs_warm4(self) -> bool:
+        """Warm pull 3 beat every earlier pull by more than warm4_gain: they're still warming up (or
+        weren't going all-out), so 100% isn't reached yet. By the scale."""
+        def kg(step):
+            side = self.path(step).with_suffix(".json")
+            meta = json.loads(side.read_text()) if side.exists() else {}
+            return None if meta.get("annotations", {}).get("exclude") else meta.get("force_kg")
+        last = kg("pull_warm3")
+        earlier = [x for x in map(kg, ["pull_base1", "pull_base2", "pull_base3", "pull_warm1", "pull_warm2"]) if x]
+        return bool(last and earlier and last > (1 + self.c["warm4_gain"]) * max(earlier))
+
+    def ask_note(self, step: str) -> None:
+        text = self.wait(f"  Note for {step} (Enter to skip): ").strip()
+        if text:
+            self.annotate(step, note=text)
 
     def walk(self, only: str | None = None, steps: list[str] | None = None) -> None:
-        steps = [only] if only else self.next_steps(steps)
-        for step in steps:
+        todo = [only] if only else self.next_steps(steps)
+        notes_due, i = [], 0
+        while i < len(todo):
+            step = todo[i]
+            i += 1
             kind = kind_of(step)
             due = self.rest_due(step)
             if due:
@@ -526,7 +766,11 @@ class Session:
                 getattr(self, kind)()
                 continue
             if kind == "set":
-                self.wait_for_go(step)
+                if self.weight_lb is None:      # resumed after pace practice: ask again
+                    self.ask_weight()
+                rest_over = time.time()
+                self.contact(step)
+                self.wait_for_go(step, late_from=rest_over if due else None)
             elif not (kind == "pull" and step[4:].isdigit()):   # the pull after a set starts on its own
                 self.wait(f"\n[{self.p}] next: {step}. Press Enter to start (Ctrl-C to stop). ")
             else:
@@ -546,13 +790,28 @@ class Session:
             self.end_host[step] = time.time()   # the rest counts from the end of the recording,
             if kind == "pull":                  # not from when the scale reading was typed
                 self.ask_force(step)
+                while self.keep_pull(step) == "redo":
+                    self.countdown(self.c["pull_rest_s"], self.end_host[step], f"rest before redoing {step}")
+                    self.wait(f"\n[{self.p}] redo: {step}. Press Enter to start. ")
+                    self.report(self.run(step))
+                    self.end_host[step] = time.time()
+                    self.ask_force(step)
+                if step == "pull_warm3" and "pull_warm4" not in todo and self.needs_warm4():
+                    self.sound.say("Still getting stronger. One more pull after the rest.")
+                    todo.insert(i, "pull_warm4")
+            if kind == "set":                   # its pull starts within seconds: notes come after it
+                notes_due.append(step)
+                continue
+            for s in notes_due + [step]:
+                self.ask_note(s)
+            notes_due = []
 
 
 def main(steps: list[str] | None = None, what: str = "the session") -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("participant", help="P01..P08")
     ap.add_argument("--only", choices=steps or STEPS, help="record just this step")
-    ap.add_argument("--weight-kg", type=float)
+    ap.add_argument("--weight-lb", type=float, help="dumbbell weight in pounds (else asked before pace practice)")
     ap.add_argument("--port")
     ap.add_argument("--quiet", action="store_true", help="no sounds")
     ap.add_argument("--config")
@@ -568,7 +827,7 @@ def main(steps: list[str] | None = None, what: str = "the session") -> None:
     rec = Recorder(port, cfg, sound)
     rec.enter = EnterKey()
     try:
-        Session(args.participant, cfg, rec, sound, weight_kg=args.weight_kg,
+        Session(args.participant, cfg, rec, sound, weight_lb=args.weight_lb,
                 wait=rec.enter.wait).walk(args.only, steps or MAIN_STEPS)
         print(f"\n  {what} done.")
     except KeyboardInterrupt:   # outside a recording (a prompt or a rest counter): nothing to save

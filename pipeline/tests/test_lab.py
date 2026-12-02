@@ -82,11 +82,16 @@ def sim(tmp_path_factory):
     return simulate(CFG, "normal", tmp_path_factory.mktemp("sim") / "n", people=1, seed=90)
 
 
-def session(sim, tmp_path, step, enter_times=()):
+def session(sim, tmp_path, step, enter_times=(), cfg=CFG):
     clock = Clock()
-    rec = Recorder(FakePort((sim / f"P01_{step}.bin").read_bytes(), clock), CFG, Quiet(), clock=clock)
+    rec = Recorder(FakePort((sim / f"P01_{step}.bin").read_bytes(), clock), cfg, Quiet(), clock=clock)
     rec.enter = FakeEnter(clock, enter_times)
-    return Session("P01", CFG, rec, rec.sound, data_dir=tmp_path, weight_kg=10.0, wait=lambda p: "")
+    return Session("P01", cfg, rec, rec.sound, data_dir=tmp_path, weight_lb=22.0, wait=lambda p: "")
+
+
+def flicks_seen(sim, step):
+    """When the operator presses Enter for the flicks: 1.5 s after the simulated ones (before the first lift)."""
+    return json.loads((sim / f"P01_{step}_truth.json").read_text())["sync_s"] + 1.5
 
 
 def test_rest_recording_is_saved_named_and_checked(sim, tmp_path):
@@ -101,29 +106,43 @@ def test_rest_recording_is_saved_named_and_checked(sim, tmp_path):
 def test_set_recording_marks_the_end_on_the_recordings_clock(sim, tmp_path):
     truth = json.loads((sim / "P01_set1_truth.json").read_text())
     end_at = truth["stop_point_s"] + 2.0
-    ses = session(sim, tmp_path, "set1", enter_times=[end_at])
+    ses = session(sim, tmp_path, "set1", enter_times=[flicks_seen(sim, "set1"), end_at])
     result = ses.run("set1")
     meta = json.loads((tmp_path / "P01_set1.json").read_text())
     marks = dict((label, t) for t, label in meta["markers"])
     assert marks["end"] == pytest.approx(end_at, abs=0.1)
     assert marks["sync_cue"] == pytest.approx(CFG["lab"]["still_s"], abs=0.1)
-    assert meta["set"] == 1 and meta["weight_kg"] == 10.0 and meta["rest_before_s"] is None
+    assert meta["set"] == 1 and meta["weight_lb"] == 22.0 and meta["weight_kg"] == 9.98 and meta["rest_before_s"] is None
+    assert meta["posture"] == "back against the wall"
     assert result["lifts_seen"] >= len(truth["reps"]) - 2 and result["ok"]
 
 
 def test_set_3_needs_two_presses_stop_point_then_failure(sim, tmp_path):
     truth = json.loads((sim / "P01_set3_truth.json").read_text())
-    ses = session(sim, tmp_path, "set3", enter_times=[truth["stop_point_s"], truth["failure_s"] + 1])
+    ses = session(sim, tmp_path, "set3", enter_times=[flicks_seen(sim, "set3"), truth["stop_point_s"], truth["failure_s"] + 1])
     ses.run("set3")
     labels = [lab for _, lab in json.loads((tmp_path / "P01_set3.json").read_text())["markers"]]
     assert "stop_called" in labels and "end" in labels
 
 
 def test_pull_marks_and_loudness(sim, tmp_path):
-    result = session(sim, tmp_path, "pull_base1").run("pull_base1")
+    import copy
+    old = copy.deepcopy(CFG)                     # the simulator still pulls 2-5 s (the protocol before P05)
+    old["lab"].update(pull_lead_s=2, pull_s=3)
+    result = session(sim, tmp_path, "pull_base1", cfg=old).run("pull_base1")
     marks = dict((lab, t) for t, lab in json.loads((tmp_path / "P01_pull_base1.json").read_text())["markers"])
     assert marks["pull_start"] == pytest.approx(2.0, abs=0.1) and marks["pull_end"] == pytest.approx(5.0, abs=0.1)
     assert result["pull_rms_mv"] > 5
+
+
+def test_pulls_count_in_last_5_s_and_cheer(sim, tmp_path):
+    ses = session(sim, tmp_path / "x", "pull_base1")
+    ses.run("pull_base1")
+    marks = dict((lab, t) for t, lab in json.loads((tmp_path / "x" / "P01_pull_base1.json").read_text())["markers"])
+    assert marks["pull_start"] == pytest.approx(4.0, abs=0.1)   # (the simulated stream ends at 7 s: no end check)
+    assert CFG["lab"]["pull_s"] == 5
+    said = ses.sound.said
+    assert said[1:5] == ["Three", "Two", "One", "Pull!"] and "Harder! Keep pulling!" in said
 
 
 def test_steps_follow_the_protocol_and_rest_order(tmp_path):
@@ -136,7 +155,7 @@ def test_steps_follow_the_protocol_and_rest_order(tmp_path):
 
 def test_set_3_says_what_each_press_marked(sim, tmp_path):
     truth = json.loads((sim / "P01_set3_truth.json").read_text())
-    ses = session(sim, tmp_path, "set3", enter_times=[truth["stop_point_s"], truth["failure_s"] + 1])
+    ses = session(sim, tmp_path, "set3", enter_times=[flicks_seen(sim, "set3"), truth["stop_point_s"], truth["failure_s"] + 1])
     ses.run("set3")
     said = " | ".join(ses.sound.said)
     assert "Stop point marked" in said and "Keep going to failure" in said and "Failure marked" in said
@@ -144,7 +163,7 @@ def test_set_3_says_what_each_press_marked(sim, tmp_path):
 
 
 def test_ctrl_c_mid_recording_keeps_what_was_recorded(sim, tmp_path):
-    ses = session(sim, tmp_path, "set3", enter_times=[10.0])
+    ses = session(sim, tmp_path, "set3", enter_times=[flicks_seen(sim, "set3"), 10.0])
 
     def ctrl_c():
         raise KeyboardInterrupt
@@ -220,16 +239,19 @@ def test_countdown_can_be_skipped(tmp_path):
     assert clock[0] < 5
 
 
-def test_pace_practice_plays_the_metronome_until_enter(tmp_path):
+def test_pace_practice_plays_the_metronome_until_clean(tmp_path):
     import time as _t
-    ses = Session("P02", CFG, recorder=None, sound=Quiet(), data_dir=tmp_path, weight_kg=10.0,
-                  wait=lambda p: _t.sleep(2.7))
+
+    def wait(prompt):
+        _t.sleep(2.7)
+        return "clean"
+    ses = Session("P02", CFG, recorder=None, sound=Quiet(), data_dir=tmp_path, weight_lb=15.0, wait=wait)
     beats = []
     ses.sound.beat = beats.append
     ses.pace()
     n = len(beats)
     _t.sleep(1.2)
-    assert beats[:2] == [True, False] and len(beats) == n     # up, down ... and silent once Enter came
+    assert beats[:2] == [True, False] and len(beats) == n     # up, down ... and silent once it was clean
     assert "pace" in ses.end_host
 
 
@@ -426,16 +448,16 @@ def test_report_pull_table_uses_the_best_of_6_and_shows_the_drop(tmp_path):
 
 def test_pace_asks_for_the_weight_when_it_wasnt_given(tmp_path):
     import time as _t
-    typed = iter(["", "heavy", "7,5", "enter"])
+    typed = iter(["", "heavy", "16,5", "clean"])
 
     def wait(prompt):
-        if "metronome" in prompt:
+        if "fault" in prompt:
             _t.sleep(0.1)
         return next(typed)
     ses = Session("P02", CFG, recorder=None, sound=Quiet(), data_dir=tmp_path, wait=wait)
     ses.sound.beat = lambda up: None
     ses.pace()
-    assert ses.weight_kg == 7.5
+    assert ses.weight_lb == 16.5
 
 
 def test_sets_without_flicks_line_up_on_the_first_lift_and_raters_have_own_sheets(sim, tmp_path, monkeypatch):
@@ -475,3 +497,152 @@ def test_a_blank_stop_point_is_kept_as_no_stop_seen(sim, tmp_path):
     assert report.iloc[0].status == "one rater only, no stop seen"
     lab = json.loads((tmp_path / "P01_set1.json").read_text())["labels"]
     assert lab["stop_point_s"] is None and lab["set_start_s"] is not None
+
+
+# ---- 2026-12-01 kit changes for P05-P08: flick step, form gate, contact check, pulls, rests, notes
+
+def _marks(path):
+    return [(t, lab) for t, lab in json.loads(path.read_text())["markers"]]
+
+
+def test_the_metronome_waits_for_the_flicks_to_be_accepted(sim, tmp_path):
+    press = flicks_seen(sim, "set1")
+    truth = json.loads((sim / "P01_set1_truth.json").read_text())
+    ses = session(sim, tmp_path, "set1", enter_times=[press, truth["stop_point_s"] + 2])
+    beats = []
+    ses.sound.beat = lambda up: beats.append(ses.rec.clock())
+    ses.run("set1")
+    marks = dict((lab, t) for t, lab in _marks(tmp_path / "P01_set1.json"))
+    c = CFG["lab"]
+    assert marks["flicks_ok"] == pytest.approx(press, abs=0.1)
+    assert marks["metronome_start"] == pytest.approx(press + c["settle_s"] + c["count_in"] * c["cadence_s"] / 2, abs=0.1)
+    assert min(beats) >= press                       # no beat before the flicks were accepted
+    said = ses.sound.said
+    assert said[0].startswith("Participant 1, set 1") and "wall" in said[0]
+    assert said.index("Got it.") < said.index("Three") < said.index("Two") < said.index("One")
+    assert find_flicks(tmp_path / "P01_set1.bin", CFG) == pytest.approx(truth["sync_s"], abs=0.15)
+
+
+def test_flicks_not_seen_are_asked_for_again_and_found_after_the_retry(sim, tmp_path):
+    truth = json.loads((sim / "P01_set2_truth.json").read_text())
+    early = CFG["lab"]["still_s"] + 0.1              # Enter before the (simulated) flicks: nothing to find yet
+    ses = session(sim, tmp_path, "set2", enter_times=[early, flicks_seen(sim, "set2"), truth["stop_point_s"] + 2])
+    ses.run("set2")
+    labels = [lab for _, lab in _marks(tmp_path / "P01_set2.json")]
+    assert labels.index("flicks_retry") < labels.index("flicks_ok")
+    assert any("Flick again" in x for x in ses.sound.said)
+    assert find_flicks(tmp_path / "P01_set2.bin", CFG) == pytest.approx(truth["sync_s"], abs=0.15)
+
+
+def test_the_set_goes_on_without_flicks_after_three_tries(sim, tmp_path):
+    truth = json.loads((sim / "P01_set1_truth.json").read_text())
+    s0 = CFG["lab"]["still_s"]
+    ses = session(sim, tmp_path, "set1", enter_times=[s0 + 0.05, s0 + 0.1, s0 + 0.15, truth["stop_point_s"] + 2])
+    ses.run("set1")
+    labels = [lab for _, lab in _marks(tmp_path / "P01_set1.json")]
+    assert labels.count("flicks_retry") == 2 and "flicks_given_up" in labels and "end" in labels
+    assert "Going on without the flicks." in ses.sound.said
+
+
+def _contact_session(tmp_path, squeeze_mv, typed=()):
+    rng = np.random.default_rng(7)
+    _write_capture(tmp_path / "P01_rest.bin", _noise(10, 3.0, rng), np.zeros((500, 3)), [])
+    x = _noise(5, 3.0, rng)
+    x[int(1.5 * 2000):int(3.5 * 2000)] += rng.normal(0, squeeze_mv, 4000)
+    stream = _write_capture(tmp_path / "stream.bin", x, np.zeros((250, 3)), []).read_bytes()
+    clock = Clock()
+    rec = Recorder(FakePort(stream, clock), CFG, Quiet(), clock=clock)
+    rec.enter = FakeEnter(clock, [])
+    it = iter(typed)
+    return Session("P01", CFG, rec, rec.sound, data_dir=tmp_path, wait=lambda p: next(it))
+
+
+def test_contact_check_passes_a_real_squeeze_and_saves_it(tmp_path):
+    ses = _contact_session(tmp_path, 40.0)
+    assert ses.contact("set2")
+    assert (tmp_path / "P01_set2_contact.bin").exists()
+    meta = json.loads((tmp_path / "P01_set2_contact.json").read_text())
+    assert meta["recording"] == "contact"
+    assert load_sets is not None and not list(tmp_path.glob("*_set[0-9].bin"))   # not mistaken for a set
+
+
+def test_contact_check_catches_a_dead_sensor_and_can_be_skipped(tmp_path):
+    ses = _contact_session(tmp_path, 0.0, typed=["skip"])
+    assert not ses.contact("set1")
+    assert "The sensor isn't reading the muscle." in ses.sound.said
+
+
+def test_rest_overrun_is_saved_and_warned(tmp_path):
+    ses = Session("P01", CFG, recorder=None, sound=Quiet(), data_dir=tmp_path)
+    (tmp_path / "P01_set1.json").write_text(json.dumps({"host_start": 1000.0, "duration_s": 50.0}))
+    assert ses.real_rest(2, 1000.0 + 50 + 278) == 278.0 and ses.real_rest(1, 5.0) is None
+    (tmp_path / "P01_set2.json").write_text(json.dumps({"rest_real_s": 278.0, "rest_before_s": 60}))
+    assert ses.set_warnings("set2") == ["rest was 278 s, ordered 60 s"]
+
+
+def test_the_go_prompt_says_how_late_the_set_is(tmp_path):
+    import time as _t
+    said = []
+
+    def wait(prompt):
+        assert "Camera recording" in prompt
+        _t.sleep(0.4)
+        return "go"
+    ses = Session("P01", CFG, recorder=None, sound=Quiet(), data_dir=tmp_path, wait=wait)
+    ses.sound.say_quiet = said.append
+    ses.wait_for_go("set2", late_from=_t.time() - CFG["lab"]["rest_late_every_s"] + 0.2)
+    assert said and said[0].endswith("seconds late")
+
+
+def test_pulls_are_kept_redone_or_excluded_on_the_spot(tmp_path):
+    for step in ("pull_warm2", "pull1"):
+        (tmp_path / f"P01_{step}.json").write_text(json.dumps({"step": step}))
+    typed = iter(["r", "x", "strap slipped", "r", ""])
+    ses = Session("P01", CFG, recorder=None, sound=Quiet(), data_dir=tmp_path, wait=lambda p: next(typed))
+    assert ses.keep_pull("pull_warm2") == "redo"               # before set 1: can be redone
+    assert ses.keep_pull("pull_warm2") == "excluded"
+    ann = json.loads((tmp_path / "P01_pull_warm2.json").read_text())["annotations"]
+    assert ann["exclude"] and ann["exclude_reason"] == "strap slipped"
+    assert ses.keep_pull("pull1") == "keep"                    # after a set 'r' isn't offered: asked again
+
+
+def test_a_4th_warm_pull_when_pull_3_is_still_climbing(tmp_path):
+    ses = Session("P01", CFG, recorder=None, sound=Quiet(), data_dir=tmp_path)
+    for step, kg in [("pull_base1", 20), ("pull_base2", 21), ("pull_warm1", 22), ("pull_warm2", 22.5), ("pull_warm3", 25)]:
+        (tmp_path / f"P01_{step}.json").write_text(json.dumps({"force_kg": kg}))
+    assert ses.needs_warm4()                                   # 25 > 1.1 x 22.5
+    (tmp_path / "P01_pull_warm3.json").write_text(json.dumps({"force_kg": 24}))
+    assert not ses.needs_warm4()
+    assert ses.rest_due("pull_warm4") is None or ses.rest_due("pull_warm4")[0] == CFG["lab"]["pull_rest_s"]
+
+
+def test_operator_notes_go_into_the_recordings_json(tmp_path):
+    (tmp_path / "P01_set1.json").write_text(json.dumps({"step": "set1"}))
+    typed = iter(["camera bumped at rep 8", ""])
+    ses = Session("P01", CFG, recorder=None, sound=Quiet(), data_dir=tmp_path, wait=lambda p: next(typed))
+    ses.ask_note("set1")
+    ses.ask_note("set1")                                       # Enter = no note
+    assert json.loads((tmp_path / "P01_set1.json").read_text())["annotations"]["notes"] == ["camera bumped at rep 8"]
+
+
+def test_form_gate_says_the_fixes_and_records_them(tmp_path):
+    import time as _t
+    typed = iter(["s", "d", "s", "12", "clean"])
+
+    def wait(prompt):
+        _t.sleep(0.05)
+        return next(typed)
+    ses = Session("P02", CFG, recorder=None, sound=Quiet(), data_dir=tmp_path, weight_lb=15.0, wait=wait)
+    ses.sound.beat = lambda up: None
+    ses.pace()
+    assert ses.sound.said.count("Keep your back against the wall.") == 2 and "Pin your elbow to your side." in ses.sound.said
+    gate = json.loads((tmp_path / "P02_pace.json").read_text())
+    assert gate["cues"]["swing"] == 2 and gate["cues"]["drift"] == 1 and gate["weights_lb"] == [15.0, 12.0]
+    assert ses.weight_lb == 12.0 and gate["posture"] == "back against the wall"
+
+
+def test_set_1_carries_the_form_gate_record(sim, tmp_path):
+    (tmp_path / "P01_pace.json").write_text(json.dumps({"cues": {"swing": 3}, "seconds_to_clean": 70}))
+    truth = json.loads((sim / "P01_set1_truth.json").read_text())
+    session(sim, tmp_path, "set1", enter_times=[flicks_seen(sim, "set1"), truth["stop_point_s"] + 2]).run("set1")
+    assert json.loads((tmp_path / "P01_set1.json").read_text())["form_gate"]["cues"]["swing"] == 3
