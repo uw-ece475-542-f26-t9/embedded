@@ -2,7 +2,7 @@
 
     python -m pipeline.export ../fatigue-data/recordings \
         --header ../embedded/firmware/fatigue_sensor/model_v1_data.h \
-        --ref ../fatigue-data/reference/model-v1 --sets P04_set1 P01_set3
+        --ref ../fatigue-data/reference/model-v1
 
 Model v1 = core-v1 (#1 middle pitch, #8 loudness, #13a middle-pitch slope, #15 speed loss, #17 top-angle
 change, #22 tremor), Kalman filters, straight line (ridge), warning policy. Trained on every labelled
@@ -84,23 +84,37 @@ def _knobs(cfg: dict) -> list[str]:
     return out
 
 
-def hang_samples(sets: list, cfg: dict) -> int:
-    """The angle stage's "stillest hang_s" window in IMU samples. The Python sizes it from the
-    recording's median IMU spacing, which the board can't know in advance; the board stamps IMU
-    readings in 8 ms steps, so that median is the same in every recording (24 ms -> 13 samples on
-    2026-11-20). Measured on the training sets and fixed in the header; it refuses if they disagree."""
-    ns = set()
+def imu_windows(sets: list, cfg: dict) -> dict:
+    """Windows the pipeline sizes in IMU samples from each recording's MEDIAN IMU spacing, which the
+    board can't know in advance. The board stamps IMU readings in 8 ms steps, so the median is the
+    same in every recording (~24 ms, not 20, on 2026-11-20). Measured on the training sets and fixed
+    in the header; refuses if any window differs between sets. Also the tremor band-pass, designed
+    (as find_lifts does) for 1 / that spacing: 41.7/s, though the IMU runs at ~50/s, so the "7-14 Hz"
+    band really passes ~8.4-16.8 Hz. Copied as is: changing it changes v1's tremor feature."""
+    from scipy import signal
+    f, a = cfg["features"], cfg["angle"]
+    per = {}
+    dts = []
     for s in sets:
-        d = np.diff(load_session(s.path, cfg).imu_t)
-        ns.add(max(1, int(round(cfg["angle"]["hang_s"] / np.median(d)))))
-    if len(ns) != 1:
-        raise SystemExit(f"hang window differs between training sets: {sorted(ns)} samples")
-    return ns.pop()
+        dt = float(np.median(np.diff(load_session(s.path, cfg).imu_t)))
+        dts.append(dt)
+        for name, secs in (("ANGLE_HANG_N", a["hang_s"]), ("LIFT_MERGE_N", f["lift_merge_gap_s"]),
+                           ("LIFT_TOP_WAIT_N", f["top_wait_s"])):
+            per.setdefault(name, set()).add(max(1, int(round(secs / dt))) if name == "ANGLE_HANG_N" else int(round(secs / dt)))
+    bad = {k: sorted(v) for k, v in per.items() if len(v) != 1}
+    if bad:
+        raise SystemExit(f"IMU windows differ between training sets: {bad}")
+    dt = float(np.median(dts))
+    lo, hi = f["tremor_band_hz"]
+    fs = 1 / dt
+    sos = signal.butter(2, [lo, min(hi, 0.45 * fs)], btype="bandpass", fs=fs, output="sos")
+    return {**{k: v.pop() for k, v in per.items()}, "dt": dt, "sos": sos}
 
 
 def header(model: Warned, sets: list, cfg: dict) -> str:
     m: FatigueModel = model.model
     t, reg, pol = m.table, m.reg, model.policy
+    win = imu_windows(sets, cfg)
     fs = float(cfg["input"]["emg_hz"])
     taps = bandpass_taps(fs, cfg)
     specs = {sp.feature: sp for sp in t.specs}
@@ -130,9 +144,17 @@ def header(model: Warned, sets: list, cfg: dict) -> str:
         "",
         "// ---- front end: config.toml, as run by the pipeline",
         f"constexpr float EMG_HZ = {_f(fs)};",
-        "// The \"stillest hang_s\" window in IMU samples (measured on the training sets: the board's",
-        "// 8 ms IMU stamps make the median spacing 24 ms, not 20).",
-        f"constexpr int ANGLE_HANG_N = {hang_samples(sets, cfg)};",
+        "// Windows in IMU samples, sized (as the pipeline does) from the median IMU spacing, measured",
+        f"// on the training sets: {win['dt'] * 1000:.3f} ms (the board's 8 ms IMU stamps; not 20).",
+        f"constexpr int ANGLE_HANG_N = {win['ANGLE_HANG_N']};      // the \"stillest hang_s\" window",
+        f"constexpr int LIFT_MERGE_N = {win['LIFT_MERGE_N']};      // a stall this short mid-lift doesn't split it",
+        f"constexpr int LIFT_TOP_WAIT_N = {win['LIFT_TOP_WAIT_N']};   // the top is final when lowering starts, or this long after the rise",
+        "constexpr int LIFT_RISE_BACK_N = 5;    // the rise is measured from the lowest angle in this many samples before the start",
+        "// Tremor band-pass (2nd-order Butterworth, scipy butter(..., output='sos')), run on each gyro axis from",
+        f"// the first IMU sample. Designed for 1 / {win['dt'] * 1000:.3f} ms = {1 / win['dt']:.2f}/s, as the pipeline does:",
+        "// the IMU really runs at ~50/s, so the nominal 7-14 Hz band passes ~8.4-16.8 Hz. Kept for v1.",
+        f"constexpr int TREMOR_SECTIONS = {len(win['sos'])};",
+        "constexpr float TREMOR_SOS[TREMOR_SECTIONS][6] = {" + ", ".join(_arr(r) for r in win["sos"]) + "};",
         *_knobs(cfg),
         "",
         f"// Linear-phase band-pass ({len(taps)} taps, Kaiser): delay (taps-1)/2 samples. scipy.signal.firwin.",
@@ -222,13 +244,13 @@ def ref_set(s, model: Warned, cfg: dict, out: Path) -> dict:
     pd.DataFrame({"t_s": t_emg, "emg_mv": cl.emg, "skip": cl.skip.astype(int)}).to_csv(
         out / "1_emg_clean.csv", index=False, float_format="%.6g")
     pd.DataFrame({"t_s": track.t, "angle_deg": track.angle_deg, "rate_dps": track.rate_dps,
-                  "direction": track.direction}).to_csv(out / "2_angle.csv", index=False, float_format="%.6g")
+                  "direction": track.direction}).to_csv(out / "2_angle.csv", index=False, float_format="%.9g")
     known = np.flatnonzero(~np.isnan(track.angle_deg))
     (out / "2_angle_info.json").write_text(json.dumps({
         "hang_index": int(known[0]) if len(known) else None,     # first sample with an angle (the stillest window)
         "hang_known_s": None if np.isnan(track.hang_known_s) else float(track.hang_known_s)}, indent=1))
     lifts = find_lifts(track, ses.gyro, cfg)
-    pd.DataFrame([asdict(lf) for lf in lifts]).to_csv(out / "3_lifts.csv", index=False, float_format="%.6g")
+    pd.DataFrame([asdict(lf) for lf in lifts]).to_csv(out / "3_lifts.csv", index=False, float_format="%.9g")
     passes = find_passes(cl, track, cfg)
     pd.DataFrame([{k: v for k, v in asdict(p).items() if k != "weights"} for p in passes]).to_csv(
         out / "4_passes.csv", index=False, float_format="%.6g")
@@ -302,7 +324,9 @@ def main() -> None:
     ap.add_argument("folder")
     ap.add_argument("--header", required=True)
     ap.add_argument("--ref", required=True)
-    ap.add_argument("--sets", nargs="+", default=["P04_set1", "P01_set3"])
+    ap.add_argument("--sets", nargs="+", help="reference sets (default: every labelled set: the rarer paths, e.g. a stall\n"
+                    "merged into one lift or a top decided by the wait, only happen in some)")
+    ap.add_argument("--cases", help="also write the synthetic lift cases here (e.g. ../embedded/tools/host_test/cases)")
     ap.add_argument("--config")
     args = ap.parse_args()
     cfg = load_config(args.config)
@@ -310,9 +334,12 @@ def main() -> None:
     model, sets = train(folder, cfg)
     Path(args.header).write_text(header(model, sets, cfg))
     print(f"wrote {args.header}")
+    if args.cases:
+        for line in lift_cases(cfg, Path(args.cases), imu_windows(sets, cfg)["dt"]):
+            print(f"wrote case {line}")
     by_name = {s.name: s for s in sets}
     infos = {}
-    for name in args.sets:
+    for name in args.sets or sorted(by_name):
         infos[name] = ref_set(by_name[name], model, cfg, ref / name)
         print(f"wrote {ref / name}: {infos[name]['lifts']} lifts, {infos[name]['model_rows']} model rows")
     ref.mkdir(parents=True, exist_ok=True)
@@ -326,6 +353,51 @@ def main() -> None:
         "sets": {n: {"inputs": [rel(f"{n}.bin"), rel(f"{n[:3]}_rest.bin")], **infos[n]} for n in infos},
     }, indent=1))
     print(f"wrote {ref / 'manifest.json'}")
+
+
+
+# ------------------------------------------------------------------ synthetic cases for rare paths
+
+
+def lift_cases(cfg: dict, out: Path, dt: float) -> list[str]:
+    """Angle streams built by hand, through the pipeline's own find_lifts, for the paths real sets
+    hardly reach (2026-11-20: only 1 of 231 lifts had its top decided by the wait): a hold at the
+    top, a short stall merged into one lift, a long stall making two, a recording that ends mid-hold,
+    and a move too small to count. Synthetic, so they can live in the public firmware repo."""
+    from .angle import AngleTrack
+
+    def segs(*parts):   # (seconds, end angle) pieces, linear in between, starting at 0 deg
+        ang, a = [0.0], 0.0
+        for secs, to in parts:
+            n = max(1, int(round(secs / dt)))
+            ang += list(np.linspace(a, to, n + 1)[1:])
+            a = to
+        return np.array(ang)
+
+    cases = {
+        "hold_at_top": segs((1.0, 0), (1.0, 120), (3.0, 124), (1.0, 0), (1.0, 0)),
+        "short_stall_merges": segs((1.0, 0), (0.5, 60), (0.2, 60), (0.6, 125), (1.0, 0), (1.0, 0)),
+        "long_stall_two_lifts": segs((1.0, 0), (0.5, 60), (0.6, 60), (0.6, 125), (1.0, 0), (1.0, 0)),
+        "ends_mid_hold": segs((1.0, 0), (1.0, 120), (0.8, 122)),
+        "too_small": segs((1.0, 0), (0.5, 30), (0.5, 0), (1.0, 0)),
+    }
+    names = []
+    for name, ang in cases.items():
+        t = np.arange(len(ang)) * dt
+        rate = np.r_[0.0, np.diff(ang) / dt]
+        c = cfg["angle"]["move_dps"]
+        d = np.where(rate > c, 1, np.where(rate < -c, -1, 0))
+        tr = AngleTrack(t=t, angle_deg=ang, rate_dps=rate, direction=d, hang_known_s=0.0, forearm_axis=None)
+        lifts = find_lifts(tr, np.zeros((len(t), 3)), cfg)
+        case = out / name
+        case.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame({"t_s": t, "angle_deg": ang, "rate_dps": rate, "direction": d}).to_csv(
+            case / "angle_in.csv", index=False, float_format="%.9g")
+        pd.DataFrame([asdict(lf) for lf in lifts], columns=["i0", "i1", "t_start", "t_end", "t_top_known", "top_deg",
+                                                            "peak_dps", "tremor_dps"] if not lifts else None).to_csv(
+            case / "3_lifts.csv", index=False, float_format="%.9g")
+        names.append(f"{name}: {len(lifts)} lift(s)")
+    return names
 
 
 if __name__ == "__main__":

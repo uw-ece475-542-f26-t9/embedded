@@ -3,8 +3,8 @@
 // Model v1 for the fatigue wearable: core-v1 features -> Kalman filters -> straight line ->
 // seconds until the stop point -> 2-rep / 1-rep warnings. Every number here comes from the
 // Python pipeline (config.toml and the fit), so the firmware can't drift from it.
-// 2026-12-01 18:14 · commit 5879019 · feature config c4a631741a7b
-// Exported 2026-12-01 18:14. Trained on 11 labelled sets: P01_set1, P01_set3, P02_set1, P02_set2, P02_set3, P03_set1, P03_set2, P03_set3, P04_set1, P04_set2, P04_set3.
+// 2026-12-01 18:21 · commit 3d0fa24 · feature config c4a631741a7b
+// Exported 2026-12-01 18:21. Trained on 11 labelled sets: P01_set1, P01_set3, P02_set1, P02_set2, P02_set3, P03_set1, P03_set2, P03_set3, P04_set1, P04_set2, P04_set3.
 // Check the port against the reference values (fatigue-data/reference/model-v1).
 
 #pragma once
@@ -14,9 +14,17 @@ namespace model_v1 {
 
 // ---- front end: config.toml, as run by the pipeline
 constexpr float EMG_HZ = 2000.0f;
-// The "stillest hang_s" window in IMU samples (measured on the training sets: the board's
-// 8 ms IMU stamps make the median spacing 24 ms, not 20).
-constexpr int ANGLE_HANG_N = 13;
+// Windows in IMU samples, sized (as the pipeline does) from the median IMU spacing, measured
+// on the training sets: 23.962 ms (the board's 8 ms IMU stamps; not 20).
+constexpr int ANGLE_HANG_N = 13;      // the "stillest hang_s" window
+constexpr int LIFT_MERGE_N = 13;      // a stall this short mid-lift doesn't split it
+constexpr int LIFT_TOP_WAIT_N = 63;   // the top is final when lowering starts, or this long after the rise
+constexpr int LIFT_RISE_BACK_N = 5;    // the rise is measured from the lowest angle in this many samples before the start
+// Tremor band-pass (2nd-order Butterworth, scipy butter(..., output='sos')), run on each gyro axis from
+// the first IMU sample. Designed for 1 / 23.962 ms = 41.73/s, as the pipeline does:
+// the IMU really runs at ~50/s, so the nominal 7-14 Hz band passes ~8.4-16.8 Hz. Kept for v1.
+constexpr int TREMOR_SECTIONS = 2;
+constexpr float TREMOR_SOS[TREMOR_SECTIONS][6] = {{0.156622727f, -0.313245455f, 0.156622727f, 1.0f, -0.588834944f, 0.486678398f}, {1.0f, 2.0f, 1.0f, 1.0f, 0.619161359f, 0.490265739f}};
 // [clean]
 constexpr float CLEAN_BAND_HZ[2] = {20.0f, 450.0f};
 constexpr float CLEAN_FIR_BAND_HZ[2] = {14.0f, 455.0f};
