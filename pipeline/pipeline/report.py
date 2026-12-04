@@ -159,9 +159,11 @@ def build(folder: Path, cfg: dict, sim: bool = False, fast: bool = False) -> str
     sets = load_sets(folder)
     by_name = {s.name: s for s in sets}
     people = sorted({s.participant for s in sets})
+    lag = cfg["eval"].get("board_lag_s", 0.0)
     lines += ["## 3. Scores", f"{len(people)} people, {len(sets)} sets, leaving one person out each time. Every model's "
               "warnings are tuned on its training people only (false alarms in at most 1 in 3 sets, later sets "
-              "weighted more, then fewest misses).", ""]
+              f"weighted more, then fewest misses). Warnings are scored {lag:g} s after the model fires them: when "
+              "the firmware would show them.", ""]
     table, kept = [], Counter()
     for name, make in models(cfg, fast).items():
         made = []
@@ -170,7 +172,7 @@ def build(folder: Path, cfg: dict, sim: bool = False, fast: bool = False) -> str
             m = make()
             made.append(m)
             return m
-        df = evaluate(tracked, sets, cfg)
+        df = evaluate(tracked, sets, cfg, lag_s=cfg["eval"].get("board_lag_s", 0.0))
         row = summarize(name, df)
         row.update(weighted_rates(df, by_name, cfg))
         table.append(row)

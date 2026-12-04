@@ -88,6 +88,9 @@ grid_s = 0.5                  # score every model on this grid, using its latest
 seconds_per_rep = 2.0         # metronome pace: converts rep-based rules to seconds
 warn_s = [4.0, 2.0]           # the "2 reps" and "1 rep" warnings
 false_alarm_s = [8.0, 6.0]    # a warning is false if it fires with more than this left (4+ / 3+ reps)
+board_lag_s = 0.55            # the report scores warnings this much later: the firmware has a lift's prediction
+                              # 0.47-0.55 s after the pipeline's t_known (it waits a fixed margin for the lift's
+                              # passes; host port check, 2026-12-03). Scoring only: tuning and training don't use it
 
 # ---------------------------------------------------------------- step 4: cleaning
 [clean]

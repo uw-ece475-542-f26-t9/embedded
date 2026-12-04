@@ -1,6 +1,6 @@
-// Capture mode: streams every EMG sample, every IMU sample and the rep
-// counter's turning points and reps over USB serial as framed binary, for
-// tools/record.py to save and tools/fatigue_features.py to analyse.
+// Capture mode: streams every EMG sample, every IMU sample, the rep
+// counter's turning points and reps, and model v1's output per lift over USB
+// serial as framed binary, for the lab kit (pipeline.lab) and tools/record.py.
 //
 // Everything is stamped with the EMG sample index (2 kHz, counting from 0
 // at boot), so the streams line up exactly in the analysis.
@@ -27,11 +27,21 @@
 //        i8 +1 if it was the top of a swing up the angle, -1 if the bottom
 //   0x05 REP, when a rep is counted
 //        u32 emg_index, u16 reps since boot, u16 range of motion (0.1 deg)
-//   0x06 FEAT, after REP, with what the fatigue model saw and said
-//        u32 emg_index, u16 rep in set, u8 flags (1 emg ok, 2 has
-//        baseline, 4 alert), f32 peak deg/s, moving s, rom deg, emg rms mV,
-//        mdf Hz, f32 velocity loss, duration ratio, rom ratio, emg ratio,
-//        mdf ratio, f32 predicted reps in reserve (NaN before the baseline)
+//   0x06 (retired: the old model's FEAT frame, up to version 1)
+//   0x07 LIFT, model v1 (fatigue_pipeline.h), once per lift
+//        u32 emg_index when the board had it, u16 lift in set, u8 flags
+//        (1 baseline lift, 2 EMG ok, 4 prediction, 8 2-rep warning on,
+//        16 1-rep warning on, 32 calibrated, 64 something overflowed),
+//        f32 t_start s, t_known s (the set's clock: EMG samples since SET /
+//        EMG_FS), top deg, peak deg/s, tremor deg/s, rms mV, mdf ratio,
+//        loud ratio, speed loss, top change deg, tremor ratio,
+//        seconds left (NaN for the baseline lifts)
+//   0x08 CAL, the reply to a CAL1 line
+//        u8 ok, u8 lines, f32 resting noise mV
+//
+// Commands from the computer, one text line each: "RATE <hz>", "SET" (a set
+// starts now), "END" (it ended), "CAL1 ..." (the person's rest calibration,
+// pipeline/clean.py calibration_line).
 //
 // No Arduino code in here except the Print it writes to.
 
@@ -43,9 +53,9 @@
 
 namespace capture {
 
-constexpr uint8_t VERSION = 1;
+constexpr uint8_t VERSION = 2;
 constexpr uint8_t STATUS = 0x01, EMG = 0x02, IMU = 0x03, TURN = 0x04, REP = 0x05,
-                  FEAT = 0x06;
+                  LIFT = 0x07, CAL = 0x08;
 constexpr uint16_t EMG_PER_MV = 10;  // samples are sent in 0.1 mV
 constexpr uint8_t EMG_BLOCK = 32;    // 16 ms of EMG per frame
 

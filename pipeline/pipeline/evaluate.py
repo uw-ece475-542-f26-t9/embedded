@@ -122,7 +122,7 @@ def hold_latest(t: np.ndarray, left: np.ndarray, grid: np.ndarray) -> np.ndarray
 
 
 def score_set(s: SetData, t: np.ndarray, left: np.ndarray, cfg: dict,
-              fired: tuple[float | None, float | None] | None = None) -> dict:
+              fired: tuple[float | None, float | None] | None = None, lag_s: float = 0.0) -> dict:
     """fired: the model's own warning times (2-rep, 1-rep), from a step 9 policy. Without it a warning
     fires when the prediction first reaches warn_s, read on the grid."""
     e = cfg["eval"]
@@ -141,6 +141,8 @@ def score_set(s: SetData, t: np.ndarray, left: np.ndarray, cfg: dict,
         else:
             below = np.nonzero(pred <= warn + 1e-9)[0]
             when = float(grid[below[0]]) if len(below) else None
+        if when is not None:
+            when += lag_s   # lag_s: when the device would really show it (eval.board_lag_s in the report)
         key = f"w{len(e['warn_s']) - level + 1}"  # w2 = the "2 reps" warning, w1 = "1 rep"
         if s.stop_s is None:
             row[f"{key}_false"] = when is not None
@@ -157,7 +159,7 @@ def score_set(s: SetData, t: np.ndarray, left: np.ndarray, cfg: dict,
 # ------------------------------------------------------------------ leave one person out
 
 
-def evaluate(make_model: Callable[[], Model], sets: list[SetData], cfg: dict) -> pd.DataFrame:
+def evaluate(make_model: Callable[[], Model], sets: list[SetData], cfg: dict, lag_s: float = 0.0) -> pd.DataFrame:
     rows = []
     for person in sorted({s.participant for s in sets}):
         model = make_model()
@@ -165,7 +167,7 @@ def evaluate(make_model: Callable[[], Model], sets: list[SetData], cfg: dict) ->
         for s in (s for s in sets if s.participant == person):
             t, left = model.predict(s)
             fired = model.warnings(s) if hasattr(model, "warnings") else None
-            rows.append(score_set(s, t, left, cfg, fired))
+            rows.append(score_set(s, t, left, cfg, fired, lag_s))
     return pd.DataFrame(rows)
 
 

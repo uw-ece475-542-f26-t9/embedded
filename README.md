@@ -7,13 +7,15 @@ Embedded code for the esp-32.
 
 | Folder | What it is |
 |---|---|
-| `fatigue_sensor/` | The wearable's firmware: MyoWare 2.0 EMG, MPU-6050 IMU with rep counter, DRV2605L haptic, the on-device fatigue model, BLE to the app, and a USB capture mode for EMG analysis |
-| `tools/` | Python: record capture sessions, analyse EMG fatigue features, train the on-device model, simulate recordings, host tests |
-| `imu_test/`, `myoware_test/` | Early bring-up sketches |
+| `firmware/fatigue_sensor/` | The wearable's firmware: MyoWare 2.0 EMG, MPU-6050 IMU with rep counter, DRV2605L haptic, the on-device fatigue model (model v1), BLE to the app, and a USB capture mode for the lab kit |
+| `tools/` | Python: record capture sessions, simulate recordings; `host_test/port_check` checks the firmware's model against the pipeline |
+| `firmware/tests/` | Hardware check and bring-up sketches (`hardware_check`, `haptic_test`, `imu_test`, `myoware_test`) |
+| `pipeline/` | The Python signal-processing and ML pipeline (copy of the pipeline repo): lab kit, analysis, model v1, its export |
+| `emg-sensor-testing/` | The EMG sensor tests (October): data, analysis and reports |
 
 ## Firmware
 
-Open `fatigue_sensor/fatigue_sensor.ino` in the Arduino IDE with the
+Open `firmware/fatigue_sensor/fatigue_sensor.ino` in the Arduino IDE with the
 **esp32 by Espressif** core (3.x) and the **Adafruit MPU6050** and
 **Adafruit DRV2605 Library** libraries. Select **XIAO_ESP32S3** and flash.
 
@@ -25,64 +27,51 @@ Open `fatigue_sensor/fatigue_sensor.ino` in the Arduino IDE with the
 - **Reps** are counted from the IMU (`rep_counter.h`). The counter also
   records when each turning point happened, so an analysis can split
   recordings into reps.
-- **Fatigue model** runs after every rep; see below.
+- **Fatigue model** (model v1) runs on every lift; see below. Build with PSRAM = OPI PSRAM.
 - **BLE** IMU and EMG packets are unchanged. The rep packet grew from 8 to
   12 bytes with the model's output (below); apps that read only the first 8
   still work. See `mobile-app/lib/wearable/protocol.dart`.
-- **Serial monitor** (115200): a status line every second, a block per rep,
-  and commands: `i` model and sensor info, `h` test the haptic alert, `n`
-  start a new set, `f` I'm at failure (see below).
+- **Serial monitor** (115200): a status line every second, a line per lift,
+  and commands (then Enter): `i` model and sensor info, `h` test the haptic
+  alert, `n` start a new set, `e` end the set.
 
-## On-device fatigue model
+## On-device fatigue model (model v1)
 
-After each rep the ESP32 estimates **reps in reserve** (RIR: reps left
-before failure), and buzzes the haptic once it's at `ALERT_RIR` (2) or
-fewer.
+Per lift, the ESP32 predicts the **seconds until form breaks down** (the stop point) and raises a
+**2-rep** and a **1-rep warning**; the haptic buzzes on the 2-rep one. It is the Python pipeline
+(`pipeline/`, tag `model-v1`) ported stage by stage, each stage checked on the recorded sets:
 
-1. **Features** (`fatigue_features.h`). From the rep's lift: peak turning
-   speed, moving time, range of motion, EMG RMS (20–400 Hz band-pass, 60 Hz
-   notch) and EMG median frequency (spectrum averaged over 256 ms frames).
-   Each is divided by its median over the set's first 3 reps, so the
-   model sees change within the set, not absolute levels, and one odd rep
-   at the start doesn't skew the rest. Predictions start at rep 4. A new
-   set starts after a 15 s rest. The lift is the half of the rep with more
-   EMG, picked once the first rep is complete, so it works whichever way
-   up the board is mounted.
-2. **Model** (`fatigue_model.h`, weights in `fatigue_model_data.h`). A small
-   neural network (6 → 16 → 8 → 1) with int8 weights: 232 bytes, about
-   20 µs per prediction. At boot it checks it gives the same answers as
-   Python on test vectors stored with the weights (`i` shows the result).
-3. **Output.** Serial log, BLE rep packet bytes 8–11 (u16 RIR × 10, `0xFFFF`
-   before rep 3; u8 % of the set done, `0xFF` before rep 3; u8 flags, bit 0
-   = alert sent this set), and a FEAT frame in capture mode.
-4. **Checking it by hand.** At the end of a set taken to failure, type `f`
-   in the serial monitor. It lists the model's estimate at each rep next to
-   the true reps in reserve, with the average error, and starts a new set.
+| Stage | File | What it does |
+|---|---|---|
+| Angle | `forearm_angle.h` | forearm angle from hanging (98% gyro / 2% accelerometer), lifting / lowering |
+| Lifts | `lift_detector.h` | each lift: start, end, top angle, peak speed, tremor |
+| EMG cleaning | `emg_cleaner.h` | centred, 401-tap 20-450 Hz band-pass, gaps / jolts skipped |
+| Angle bins | `angle_bins.h` | the cleaned EMG cut into passes through 15° angle bins |
+| Features | `lift_features.h` | per lift vs the set's first 3: EMG middle frequency and loudness, speed loss, top-angle change, tremor; dead EMG blanked |
+| Prediction | `predictor.h` | Kalman filters → straight line → seconds left → warnings |
+| All of it | `fatigue_pipeline.h` | wires the stages; `model_v1_data.h` holds every number (generated by `python -m pipeline.export`) |
 
-**The model in the repo is trained on synthetic data.** It proves the
-pipeline works end to end on the board; its numbers mean nothing about real
-fatigue yet. To train on real data:
+- **Build with PSRAM:** the pipeline is ~300 KB and lives in PSRAM. Board option **PSRAM = OPI PSRAM**
+  (`--fqbn esp32:esp32:XIAO_ESP32S3:PSRAM=opi`); without it the model doesn't run (`i` says so).
+- **Calibration:** the lab kit computes the person's rest calibration (hum / interference lines, noise
+  spectrum, resting noise) from the rest recording and sends it as one `CAL1 ...` line. The board keeps
+  it in flash across reboots; `i` shows it.
+- **Sets:** the lab kit sends `SET` / `END` around each set (capture mode). In normal use a set starts
+  at boot; `n` starts a new one, `e` ends it.
+- **Output:** serial log per lift; BLE rep packet bytes 4-11: u16 lifts this set, u16 last top angle
+  × 10, u16 seconds left × 10 (`0xFFFF` before the first prediction), u8 reserved (`0xFF`), u8 flags
+  (bit 0 2-rep warning, bit 1 1-rep warning, bit 2 calibrated); a LIFT frame per lift in capture mode.
+- **Timing:** the board has each prediction ~0.5 s after the pipeline's known time (it waits for a
+  lift's last passes); the pipeline's report scores warnings with that delay (`eval.board_lag_s`).
+- **The rep counter** (`rep_counter.h`) still runs: its gyro bias is removed from every IMU reading, as
+  in the recordings model v1 was trained on, and capture mode keeps its TURN / REP frames.
 
-1. Flash with `CAPTURE_MODE 1` and record fatigue sets to failure with
-   `tools/record.py` (enter the failure rep when asked). The firmware puts
-   its own per-rep features in the recording, so the model trains on
-   exactly what the device measures.
-2. Train. This prints leave-one-person-out accuracy against a velocity-only
-   baseline and overwrites `fatigue_sensor/fatigue_model_data.h`:
-
-   ```bash
-   .venv/bin/python tools/train_model.py recordings/
-   ```
-
-3. Set `CAPTURE_MODE 0` and flash.
-
-`--synthetic` instead of a folder regenerates the synthetic model.
-
-To check the feature and model code on a computer (builds it with clang,
-runs simulated sets through it, and compares with numpy):
+**Checking the port on a computer** (no board): runs every recorded set (the private data repo's
+`reference/model-v1`) and the synthetic lift cases through the firmware code and compares each stage
+with the Python, one line per stage and set:
 
 ```bash
-.venv/bin/python tools/host_test/run.py
+tools/host_test/port_check.sh
 ```
 
 ## EMG fatigue feature test (MVP)
@@ -149,66 +138,18 @@ Files go to `recordings/` (git-ignored): a `.bin` with the raw stream and a
 
 ### 4. Analyse
 
-```bash
-.venv/bin/python tools/fatigue_features.py recordings/
-```
+The analysis is the Python pipeline in `pipeline/` (data-quality checks, the preliminary analysis, the
+leave-one-person-out report): see `pipeline/README.md`. The early MVP analysis script
+(`tools/fatigue_features.py`) and the old on-device model went with the move to model v1.
 
-For every rep it takes the lift (the half-rep with more EMG) and a 500 ms
-window centred on its EMG peak, band-passes 20–400 Hz and notches 60 Hz,
-then computes MDF, MNF, skewness and kurtosis two ways:
-
-- **STFT:** 128 ms Hann frames with a 64 ms hop.
-- **Single FFT:** one Hann-windowed FFT over the whole window.
-
-It also logs RMS and lift duration, to rule out confounds. The output goes
-to `analysis/<timestamp>/`:
-
-- **`results.md`:** the feature × method table, marked pass or fail with
-  effect sizes, plus which method goes forward, the sanity checks, the
-  confounds and any warnings.
-- **`plots/`:** per set, an overview (EMG with rep windows, arm angle with
-  turning points, spectrum) and the features against rep number. Also
-  `summary.png` with all sets overlaid.
-- **`reps.csv`, `results.csv`, `sanity.csv`:** the numbers behind the
-  report.
-
-**Sanity checks, per set.** All must pass before the table means anything:
-
-- ≥80% of the 20–400 Hz power sits below 250 Hz.
-- No 60 Hz spike is left after the notch (under 2× its neighbours).
-- No ADC clipping.
-- Contraction RMS is ≥5× resting RMS.
-- The stream is clean: no CRC errors, gaps or ADC overflows.
-
-**Pass criteria, per feature and method.** Each set is normalized to the
-mean of its first 3 reps.
-
-- **Trend:** in most fatiguing sets, the slope against rep number is
-  significant (p < 0.05) and in the expected direction. MDF and MNF should
-  drop. For skewness and kurtosis, the direction is found from the data.
-- **Size:** the change from the first 3 reps to the last 3 is more than 2×
-  the scatter around the trend line.
-- **Specificity:** no control set shows such a trend, meaning significant
-  and large in that direction.
-- **Repeatability:** in every person-session, most fatiguing sets pass trend
-  and size. This needs at least 2 people.
-
-The thresholds are constants at the top of `fatigue_features.py`.
-
-### Testing the pipeline without hardware
+### Testing without hardware
 
 ```bash
 .venv/bin/python tools/simulate_recording.py --out /tmp/sim
 ```
 
-```bash
-.venv/bin/python tools/fatigue_features.py /tmp/sim --out /tmp/sim-out
-```
-
-The simulator writes the exact capture format. The fatigued sets' EMG
-spectrum compresses about 25% over the set, and the control sets' doesn't.
-MDF and MNF should pass; skewness and kurtosis, which it doesn't model,
-should fail. This proves the pipeline only, not anything about muscle.
+The simulator writes the exact capture format, for checking the recording and decoding path. The
+firmware's model is checked with `tools/host_test/port_check.sh` (above).
 
 ### Limits to know about
 

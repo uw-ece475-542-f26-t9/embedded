@@ -53,7 +53,7 @@ from typing import Callable
 import numpy as np
 
 from .capture import EMG, STATUS, STATUS_FMT, EMG_HEAD, FrameReader
-from .clean import alias_check, rest_check
+from .clean import alias_check, calibration, calibration_line, rest_check
 from .config import ROOT, load_config
 from .load import load_session
 
@@ -336,6 +336,20 @@ class Session:
             if alt:
                 self._command(f"RATE {self.c['adc_hz']}")
 
+    def send_calibration(self, recompute: bool = False) -> None:
+        """The board's rest calibration (hum / interference lines, noise spectrum, resting noise), from
+        the rest recording: saved as <P>_calibration.json and sent to the board as one CAL1 line. Sent
+        again at the start of a resumed session (the board may have rebooted)."""
+        side = self.dir / f"{self.p}_calibration.json"
+        if recompute or not side.exists():
+            if not self.path("rest").exists():
+                return
+            side.write_text(json.dumps(calibration(load_session(self.path("rest"), self.cfg), self.cfg), indent=1))
+        cal = json.loads(side.read_text())
+        self._command(calibration_line(cal).rstrip("\n"))
+        print(f"  calibration sent to the board: {len(cal['lines_hz'])} lines ({', '.join(f'{x:g}' for x in cal['lines_hz'])} Hz), "
+              f"resting noise {cal['noise_mv']} mV")
+
     def _command(self, text: str) -> None:
         self.rec.port.write((text + "\n").encode())
 
@@ -366,6 +380,7 @@ class Session:
         cues = [Cue(0.0, say(f"{who}, set {n}. Back against the wall, arm hanging, still.")),
                 Cue(c["still_s"], say("Flick your wrist three times, then hold still."))]
         self.rec.note("sync_cue", c["still_s"])
+        self._command("SET")   # the board's model starts a set now (firmware version 2; older ones ignore it)
         print("  Watch for three sharp wrist flicks, then press Enter.")
         path, labels, st = self.path(step), [], {"phase": "flicks", "retries": []}
         numbers = ["One", "Two", "Three", "Four", "Five"][:c["count_in"]][::-1]
@@ -405,8 +420,10 @@ class Session:
                                    f"Failure marked at {now:.0f} seconds. Done. Rack the weight.")
             return labels
 
-        return self.rec.record(path, cues, until=lambda t, _: "end" in st and t >= st["end"] + c["tail_s"],
+        rec = self.rec.record(path, cues, until=lambda t, _: "end" in st and t >= st["end"] + c["tail_s"],
                                marks=marks)
+        self._command("END")   # the board's model finishes the set's last lift
+        return rec
 
     def live_flicks(self, path: Path, retries: list[float]) -> float | None:
         """The sync flicks in what the set has received so far (same finder as the label import),
@@ -754,6 +771,8 @@ class Session:
 
     def walk(self, only: str | None = None, steps: list[str] | None = None) -> None:
         todo = [only] if only else self.next_steps(steps)
+        if (self.dir / f"{self.p}_calibration.json").exists() and self.rec is not None:
+            self.send_calibration()   # a resumed session: the board may have rebooted
         notes_due, i = [], 0
         while i < len(todo):
             step = todo[i]
@@ -787,6 +806,8 @@ class Session:
                     break
                 result = self.run(step)
                 self.report(result)
+            if step == "rest":
+                self.send_calibration(recompute=True)
             self.end_host[step] = time.time()   # the rest counts from the end of the recording,
             if kind == "pull":                  # not from when the scale reading was typed
                 self.ask_force(step)

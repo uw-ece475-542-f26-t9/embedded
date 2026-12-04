@@ -5,11 +5,12 @@
 #include <Adafruit_DRV2605.h>
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
+#include <Preferences.h>
+#include <new>
 
 #include "capture.h"
 #include "emg_adc.h"
-#include "fatigue_features.h"
-#include "fatigue_model.h"
+#include "fatigue_pipeline.h"
 #include "rep_counter.h"
 
 // 1 = binary USB capture for tools/record.py and pipeline.lab, 0 = normal text logs.
@@ -42,9 +43,10 @@
 #define SNAPSHOT_PERIOD_MS 100  // EMG: 10 snapshots/s
 #define IMU_PERIOD_MS      20   // IMU: 50 Hz
 
-// Alert (haptic, and a flag in the BLE rep packet) once the model thinks
-// the set is this many reps or fewer from failure.
-constexpr float ALERT_RIR = 2;
+// Model v1 (fatigue_pipeline.h) predicts, per lift, the seconds until form breaks down (the stop
+// point) and raises a 2-rep and a 1-rep warning. The haptic buzzes on the 2-rep warning.
+// The rep counter (rep_counter.h) still runs: its gyro bias is removed from every IMU reading, as in
+// the recordings model v1 was trained on, and the capture stream keeps its TURN / REP frames.
 
 BLECharacteristic *imuChar;
 BLECharacteristic *emgChar;
@@ -60,16 +62,22 @@ bool emgFound = false;
 capture::Writer captureOut(Serial);
 capture::EmgBlocks emgBlocks;
 
-FatigueFeatures fatigueFeatures;
-RepFeatures lastFeatures;
-float lastRir = NAN;  // the model's latest estimate, NaN until it has one
-bool alertedThisSet = false;
+// ---- model v1
 
-// The model's estimates this set, for the 'f' (failure) report.
-constexpr int MAX_SET_REPS = 64;
-uint16_t setRep[MAX_SET_REPS];
-float setRir[MAX_SET_REPS];
-int setEstimates = 0;
+// What the board keeps of the pipeline's output: the latest lift and prediction.
+struct BoardObserver : PipelineObserver {
+  void row(const features_v1::Row &r);
+  void prediction(const features_v1::Row &r, const predict_v1::Output &o);
+};
+BoardObserver boardObserver;
+FatiguePipeline<BoardObserver> *pipeline = nullptr;  // ~300 KB, in PSRAM (setup)
+constexpr int BINS_BUDGET = 256;  // bins backlog per loop: keeps the loop short enough for the ADC
+
+uint16_t liftsInSet = 0;
+float lastTopDeg = NAN;
+float lastSecondsLeft = NAN;  // NaN until the first prediction of the set
+bool warn2 = false, warn1 = false;
+Preferences prefs;
 
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *server) override {
@@ -157,7 +165,12 @@ void sendSnapshot(uint32_t now) {
 
 void onEmgSample(float mv, uint8_t clipped) {
   addSample(lroundf(mv));
-  fatigueFeatures.addEmg(emgAdc.samples() - 1, mv);
+  // The model gets the EMG exactly as the capture frames carry it (0.1 mV, as it was trained on).
+  if (pipeline) {
+    const float v = mv * capture::EMG_PER_MV + 0.5f;
+    const uint16_t q = v <= 0 ? 0 : v >= 65535 ? 65535 : (uint16_t)v;
+    pipeline->addEmg(emgAdc.samples() - 1, (float)q / capture::EMG_PER_MV);
+  }
 
 #if CAPTURE_MODE
   if (emgBlocks.add(emgAdc.samples() - 1, mv, clipped)) {
@@ -213,23 +226,33 @@ void sendRepFrame(uint32_t stamp) {
   captureOut.send(capture::REP, p, Serial.availableForWrite());
 }
 
-void sendFeatFrame(uint32_t stamp, const RepFeatures &f, bool alert) {
+void sendLiftFrame(const features_v1::Row &r, const predict_v1::Output *o) {
   capture::Payload p;
-  p.u32(stamp);
-  p.u16(f.repInSet);
-  p.u8((f.emgOk ? 1 : 0) | (f.hasBaseline ? 2 : 0) | (alert ? 4 : 0));
-  p.f32(f.peakDps);
-  p.f32(f.movingS);
-  p.f32(f.romDeg);
-  p.f32(f.emgRmsMv);
-  p.f32(f.mdfHz);
-  p.f32(f.velocityLoss);
-  p.f32(f.durationRatio);
-  p.f32(f.romRatio);
-  p.f32(f.emgRatio);
-  p.f32(f.mdfRatio);
-  p.f32(lastRir);
-  captureOut.send(capture::FEAT, p, Serial.availableForWrite());
+  p.u32(emgAdc.samples());
+  p.u16(liftsInSet);
+  p.u8((r.isBaseline ? 1 : 0) | (r.emgOk == 1.0f ? 2 : 0) | (o ? 4 : 0) | (o && o->warn2 ? 8 : 0) |
+       (o && o->warn1 ? 16 : 0) | (pipeline->calibrated() ? 32 : 0) | (pipeline->overflowed() ? 64 : 0));
+  p.f32((float)r.tStart);
+  p.f32((float)r.tKnown);
+  p.f32(r.topDeg);
+  p.f32(r.peakDps);
+  p.f32(r.tremorDps);
+  p.f32(r.rmsMv);
+  p.f32(r.mdfRatio);
+  p.f32(r.loudRatio);
+  p.f32(r.speedLoss);
+  p.f32(r.topChange);
+  p.f32(r.tremorRatio);
+  p.f32(o ? o->secondsLeft : NAN);
+  captureOut.send(capture::LIFT, p, Serial.availableForWrite());
+}
+
+void sendCalFrame(bool ok) {
+  capture::Payload p;
+  p.u8(ok);
+  p.u8(pipeline ? pipeline->calibration().nLines : 0);
+  p.f32(pipeline ? pipeline->calibration().noiseMv : NAN);
+  captureOut.send(capture::CAL, p, Serial.availableForWrite());
 }
 #endif
 
@@ -245,25 +268,18 @@ bool startImu() {
 }
 
 void sendReps(uint32_t now) {
-  // Timestamp, rep count and range of motion in tenths of a degree, then
-  // the fatigue model: reps in reserve in tenths (0xFFFF until it has an
-  // estimate), how far through the set that is in % (0xFF until then), and
-  // flags (bit 0: alert). Apps that read only the first 8 bytes still work.
-  uint16_t rir10 = 0xFFFF;
-  uint8_t fatiguePct = 0xFF;
-  if (!isnan(lastRir)) {
-    rir10 = lroundf(fminf(lastRir, 6000) * 10);
-    uint16_t done = lastFeatures.repInSet;
-    fatiguePct = lroundf(100.0f * done / (done + lastRir));
-  }
-
+  // Timestamp, lifts this set and the last lift's top angle in tenths of a degree (bytes 0-7, as
+  // before), then model v1: seconds until the stop point in tenths (0xFFFF until it has a prediction),
+  // a reserved byte (0xFF; was the old model's % through the set), and flags (bit 0: the 2-rep
+  // warning, bit 1: the 1-rep warning, bit 2: calibrated).
+  uint16_t left10 = isnan(lastSecondsLeft) ? 0xFFFF : (uint16_t)lroundf(fminf(lastSecondsLeft, 6000) * 10);
   uint8_t pkt[12];
   putU32(pkt, now);
-  putU16(pkt + 4, repCounter.reps());
-  putU16(pkt + 6, lroundf(repCounter.romDeg() * 10));
-  putU16(pkt + 8, rir10);
-  pkt[10] = fatiguePct;
-  pkt[11] = alertedThisSet ? 1 : 0;
+  putU16(pkt + 4, liftsInSet);
+  putU16(pkt + 6, isnan(lastTopDeg) ? 0 : (uint16_t)lroundf(lastTopDeg * 10));
+  putU16(pkt + 8, left10);
+  pkt[10] = 0xFF;
+  pkt[11] = (warn2 ? 1 : 0) | (warn1 ? 2 : 0) | (pipeline && pipeline->calibrated() ? 4 : 0);
 
   repChar->setValue(pkt, sizeof(pkt));
   if (connected) repChar->notify();
@@ -271,47 +287,53 @@ void sendReps(uint32_t now) {
 
 void startHapticAlert();
 
-// Runs the fatigue model on a lift that's just been measured.
-void onLift(uint32_t stamp, const RepFeatures &f) {
-  if (f.repInSet == 1) {
-    alertedThisSet = false;
-    setEstimates = 0;
-  }
-  lastFeatures = f;
+// A lift from model v1. Baseline lifts (the set's first 3) get no prediction: they're what the
+// rest is compared with.
+void BoardObserver::row(const features_v1::Row &r) {
+  liftsInSet++;
+  lastTopDeg = r.topDeg;
+  if (!r.isBaseline) return;  // the prediction() call that follows does the rest
+  LOGF("Lift %u: baseline (%u of %d), top %.0f deg, peak %.0f deg/s, emg %.1f mV\n", liftsInSet, liftsInSet,
+       model_v1::FEATURES_BASELINE_LIFTS, r.topDeg, r.peakDps, r.rmsMv);
+#if CAPTURE_MODE
+  sendLiftFrame(r, nullptr);
+#endif
+  sendReps(millis());
+}
 
-  uint32_t startUs = micros();
-  lastRir = f.hasBaseline ? fatigue_model::predict(f) : NAN;
-  [[maybe_unused]] uint32_t modelUs = micros() - startUs;
-  if (!isnan(lastRir) && setEstimates < MAX_SET_REPS) {
-    setRep[setEstimates] = f.repInSet;
-    setRir[setEstimates++] = lastRir;
-  }
-
-  bool alert = !isnan(lastRir) && lastRir <= ALERT_RIR && !alertedThisSet;
-  if (alert) {
-    alertedThisSet = true;
+void BoardObserver::prediction(const features_v1::Row &r, const predict_v1::Output &o) {
+  lastSecondsLeft = o.secondsLeft;
+  const bool newWarning = o.warn2 && !warn2;
+  warn2 = o.warn2;
+  warn1 = o.warn1;
+  if (newWarning) {
 #if !CAPTURE_MODE
     // Data collection (capture mode) stays silent: a buzz would cue the participant and change when
     // they stop (the label), and the motor shakes the wrist IMU. The normal build still buzzes.
     startHapticAlert();
 #endif
   }
-
-  LOGF("Set rep %u: peak %.0f deg/s, moving %.2f s, rom %.0f deg, emg %.1f mV, mdf %.0f Hz%s\n",
-       f.repInSet, f.peakDps, f.movingS, f.romDeg, f.emgRmsMv, f.mdfHz,
-       f.emgOk ? "" : " (no emg)");
-  if (f.hasBaseline) {
-    LOGF("  vs start of set: speed %+.0f%%, time x%.2f, rom x%.2f, emg x%.2f, mdf x%.2f\n",
-         -f.velocityLoss * 100, f.durationRatio, f.romRatio, f.emgRatio, f.mdfRatio);
-    LOGF("  model: %.1f reps in reserve (%lu us)%s\n", lastRir, modelUs,
-         alert ? "  ** ALERT **" : "");
-  } else {
-    LOGF("  baseline rep %u of %d\n", f.repInSet, FatigueFeatures::BASELINE_REPS);
-  }
-
+  LOGF("Lift %u: %.1f s to the stop point%s%s | speed loss %.2f, top %+.0f deg, tremor x%.2f, emg mdf x%.3f, "
+       "loud x%.2f\n", liftsInSet, o.secondsLeft, o.warn2 ? "  ** 2-REP WARNING **" : "",
+       o.warn1 ? "  ** 1-REP WARNING **" : "", r.speedLoss, r.topChange, r.tremorRatio, r.mdfRatio, r.loudRatio);
 #if CAPTURE_MODE
-  sendFeatFrame(stamp, f, alert);
+  sendLiftFrame(r, &o);
 #endif
+  sendReps(millis());
+}
+
+void startSet() {
+  if (!pipeline) return;
+  if (pipeline->active()) pipeline->endSet();
+  pipeline->newSet(emgFound ? emgAdc.samples() : millis() * 2, model_v1::EMG_FS, BINS_BUDGET);
+  liftsInSet = 0;
+  lastTopDeg = lastSecondsLeft = NAN;
+  warn2 = warn1 = false;
+  sendReps(millis());
+}
+
+void endSet() {
+  if (pipeline) pipeline->endSet();
 }
 
 void readImu(uint32_t now) {
@@ -342,24 +364,21 @@ void readImu(uint32_t now) {
   bool rep = repCounter.update(a, w, dt, stamp);
   Vec3 wc = w - repCounter.gyroBias();
 
-  fatigueFeatures.addImu(stamp, norm(wc));
-  RepFeatures lift;
-  bool lifted = false;
-  if (repCounter.turnCount() != turnsBefore) {
-    lifted = fatigueFeatures.addTurn(repCounter.lastTurn(), &lift);
-#if CAPTURE_MODE
-    sendTurnFrame(repCounter.lastTurn());
-#endif
+  // Model v1 gets the IMU exactly as the capture frames carry it (milli-g and 0.1 deg/s, truncated,
+  // bias removed): that's what it was trained on.
+  if (pipeline) {
+    const float aq[3] = {(int16_t)(a.x * 1000) / 1000.0f, (int16_t)(a.y * 1000) / 1000.0f, (int16_t)(a.z * 1000) / 1000.0f};
+    const float wq[3] = {(int16_t)(wc.x * 10) / 10.0f, (int16_t)(wc.y * 10) / 10.0f, (int16_t)(wc.z * 10) / 10.0f};
+    pipeline->addImu(stamp, aq, wq);
   }
 
-  if (rep) {
 #if CAPTURE_MODE
-    sendRepFrame(stamp);
+  if (repCounter.turnCount() != turnsBefore) sendTurnFrame(repCounter.lastTurn());
+  if (rep) sendRepFrame(stamp);
+#else
+  (void)turnsBefore;
+  (void)rep;
 #endif
-    LOGF("Rep %u, %.0f deg\n", repCounter.reps(), repCounter.romDeg());
-  }
-  if (lifted) onLift(stamp, lift);
-  if (rep || lifted) sendReps(now);
 
 #if CAPTURE_MODE
   sendImuFrame(stamp, a, wc);
@@ -421,85 +440,91 @@ void updateHaptic(uint32_t now) {
 // ---- Info and serial commands ----
 
 void printInfo() {
-  [[maybe_unused]] float error = fatigue_model::selfTestError();
-  uint32_t startUs = micros();
-  volatile float sink = 0;
-  for (int i = 0; i < 1000; i++) {
-    sink = sink + fatigue_model::predict(fatigue_model::TEST_IN[i % fatigue_model::N_TEST]);
-  }
-  [[maybe_unused]] float us = (micros() - startUs) / 1000.0f;
-
-  LOGF("Fatigue model, trained on %s\n", fatigue_model::SOURCE);
-  LOGF("  self-test %s: largest difference from Python %.6f reps; %.1f us per prediction\n",
-       error < 0.01f ? "ok" : "FAILED", error, us);
-  LOGF("  sensors: EMG %s, IMU %s, haptic %s. Alert at %.0f reps in reserve or fewer.\n",
-       emgFound ? "ok" : "missing", imuFound ? "ok" : "missing",
-       hapticFound ? "ok" : "missing", ALERT_RIR);
-  LOGF("  this set: %u reps\n", fatigueFeatures.repsInSet());
-  LOGLN("  serial commands: i = this info, h = test the haptic alert, n = start a new set,");
-  LOGLN("                   f = I'm at failure (shows how far off the model was, starts a new set)");
-}
-
-void startNewSet() {
-  fatigueFeatures.newSet();
-  lastRir = NAN;
-  alertedThisSet = false;
-  setEstimates = 0;
-}
-
-// The set ended at failure: the last rep done was the failure rep, so the
-// true reps in reserve at rep r was (failure rep - r).
-void reportFailure() {
-  uint16_t failure = fatigueFeatures.repsInSet();
-  LOGF("Failure at rep %u. Model's estimates vs actual reps in reserve:\n", failure);
-  float totalError = 0;
-  for (int i = 0; i < setEstimates; i++) {
-    int actual = (int)failure - setRep[i];
-    float error = setRir[i] - actual;
-    totalError += fabsf(error);
-    LOGF("  rep %2u: model %4.1f, actual %2d, off by %+.1f\n", setRep[i], setRir[i], actual, error);
-  }
-  if (setEstimates > 0) {
-    LOGF("  average error %.1f reps over %d estimates\n", totalError / setEstimates, setEstimates);
+  LOGLN("Fatigue model v1: core-v1 features -> Kalman filters -> straight line -> seconds to the stop point");
+  LOGF("  warnings: 2-rep and 1-rep at <= %.1f / %.1f s for %d / %d lifts in a row; haptic on the 2-rep one\n",
+       model_v1::WARN_THRESHOLD_S[0], model_v1::WARN_THRESHOLD_S[1], model_v1::WARN_PERSIST[0], model_v1::WARN_PERSIST[1]);
+  if (!pipeline) {
+    LOGLN("  NOT RUNNING: no PSRAM. Build with the XIAO_ESP32S3 PSRAM option set to OPI PSRAM.");
   } else {
-    LOGF("  no estimates this set (they start at rep %d)\n", FatigueFeatures::BASELINE_REPS + 1);
+    const features_v1::Calibration &c = pipeline->calibration();
+    LOGF("  calibration: %s", pipeline->calibrated() ? "" : "none yet (send the lab kit's CAL1 line)\n");
+    if (pipeline->calibrated()) {
+      LOGF("%d lines (", c.nLines);
+      for (int k = 0; k < c.nLines; k++) LOGF(k ? ", %.1f" : "%.1f", c.linesHz[k]);
+      LOGF(" Hz), resting noise %.2f mV\n", c.noiseMv);
+    }
+    LOGF("  this set: %s, %u lifts, hanging %s%s\n", pipeline->active() ? "running" : "not started", liftsInSet,
+         pipeline->hangKnown() ? "found" : "not found yet", pipeline->overflowed() ? ", SOMETHING OVERFLOWED" : "");
   }
-  startNewSet();
-  LOGLN("New set");
+  LOGF("  sensors: EMG %s, IMU %s, haptic %s. Free: %u KB RAM, %u KB PSRAM\n", emgFound ? "ok" : "missing",
+       imuFound ? "ok" : "missing", hapticFound ? "ok" : "missing", (unsigned)(ESP.getFreeHeap() / 1024),
+       (unsigned)(ESP.getFreePsram() / 1024));
+  LOGLN("  serial commands (then Enter): i = this info, h = test the haptic alert, n = start a new set,");
+  LOGLN("                                e = end the set, CAL1 ... = the lab kit's calibration line");
 }
 
+// The person's rest calibration, from the lab kit (one CAL1 line), kept across reboots.
+void calibrate(const char *line, size_t len) {
+  const bool ok = pipeline && pipeline->setCalibration(line, len);
+  if (ok) {
+    prefs.putBytes("cal", &pipeline->calibration(), sizeof(features_v1::Calibration));
+    prefs.putUChar("calv", 1);
+  }
+  LOGF("Calibration %s\n", ok ? "received and saved" : "line refused (garbled or wrong format)");
 #if CAPTURE_MODE
-// Capture mode takes one text command from the computer: "RATE <hz>\n" sets the ADC rate (the
-// aliasing check records rest at two rates). Everything the board sends stays binary frames; the
-// new rate shows up in the next STATUS frame.
-void handleCaptureCommands() {
-  static char line[24];
-  static uint8_t n = 0;
+  sendCalFrame(ok);
+#endif
+}
+
+void loadCalibration() {
+  features_v1::Calibration c;
+  if (pipeline && prefs.getUChar("calv", 0) == 1 && prefs.getBytesLength("cal") == sizeof(c) &&
+      prefs.getBytes("cal", &c, sizeof(c)) == sizeof(c)) {
+    pipeline->setCalibration(c);
+  }
+}
+
+// Commands come as text lines (the calibration line is ~3.7 KB). Capture mode: "RATE <hz>", "SET",
+// "END", "CAL1 ...". Otherwise also i / h / n / e.
+void handleLine(const char *line, size_t n) {
+  if (n > 5 && strncmp(line, "CAL1 ", 5) == 0) {
+    calibrate(line, n);
+#if CAPTURE_MODE
+  } else if (n > 5 && strncmp(line, "RATE ", 5) == 0) {
+    emgAdc.setRate((uint32_t)atol(line + 5));
+#endif
+  } else if (strcmp(line, "SET") == 0 || strcmp(line, "n") == 0) {
+    startSet();
+    LOGLN("New set");
+  } else if (strcmp(line, "END") == 0 || strcmp(line, "e") == 0) {
+    endSet();
+    LOGLN("Set ended");
+  } else if (strcmp(line, "i") == 0) {
+    printInfo();
+  } else if (strcmp(line, "h") == 0) {
+    LOGLN("Haptic alert test");
+    startHapticAlert();
+  }
+}
+
+void readCommands() {
+  static char line[4096];
+  static size_t n = 0;
+  static bool tooLong = false;
   while (Serial.available()) {
     char c = Serial.read();
     if (c == '\n' || c == '\r') {
       line[n] = 0;
-      if (n > 5 && strncmp(line, "RATE ", 5) == 0) emgAdc.setRate((uint32_t)atol(line + 5));
+      if (n && !tooLong) handleLine(line, n);
       n = 0;
+      tooLong = false;
     } else if (n < sizeof(line) - 1) {
       line[n++] = c;
+    } else {
+      tooLong = true;  // not a command we know: drop the whole line
     }
   }
 }
-#endif
-
-#if !CAPTURE_MODE
-void handleSerial() {
-  while (Serial.available()) {
-    switch (Serial.read()) {
-      case 'i': printInfo(); break;
-      case 'h': LOGLN("Haptic alert test"); startHapticAlert(); break;
-      case 'n': startNewSet(); LOGLN("New set"); break;
-      case 'f': reportFailure(); break;
-    }
-  }
-}
-#endif
 
 // ---- Setup and main loop ----
 
@@ -560,6 +585,17 @@ void setup() {
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
 
   service->start();
+
+  // Model v1: ~300 KB, in PSRAM (built with PSRAM = OPI).
+  if (psramFound()) {
+    void *mem = ps_malloc(sizeof(FatiguePipeline<BoardObserver>));
+    if (mem) pipeline = new (mem) FatiguePipeline<BoardObserver>(boardObserver);
+  }
+  prefs.begin("fatigue", false);
+  loadCalibration();
+#if !CAPTURE_MODE
+  startSet();  // normal use: a set from boot (n starts a new one); the lab kit sends SET / END instead
+#endif
   sendReps(millis());
 
   BLEAdvertising *adv = BLEDevice::getAdvertising();
@@ -589,14 +625,12 @@ void loop() {
     sendSnapshot(now);
   }
 
-  updateHaptic(millis());
+  if (pipeline) pipeline->pump();  // the bins stage's backlog, a slice per loop
 
-#if !CAPTURE_MODE
-  handleSerial();
-#endif
+  updateHaptic(millis());
+  readCommands();
 
 #if CAPTURE_MODE
-  handleCaptureCommands();
   if (now - lastStatusMs >= 1000) {
     lastStatusMs += 1000;
     sendStatus(now);

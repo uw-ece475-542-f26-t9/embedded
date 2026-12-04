@@ -110,3 +110,15 @@ def test_normal_world_oracle_beats_every_baseline(worlds):
 def test_effort_world_oracle_never_warns(worlds):
     oracle = evaluate(lambda: Oracle(CFG), worlds["effort"], CFG)
     assert not oracle["w2_false"].any() and not oracle["w1_false"].any()
+
+
+def test_board_lag_moves_every_warning_later_and_can_turn_a_late_hit_into_a_miss():
+    s = SetData(name="x", path=None, participant="P01", set_no=1, rest_before_s=None,
+                set_start_s=0.0, stop_s=20.0, failure_s=None, meta={})
+    t = np.arange(0.0, 20.0, 0.5)
+    fired = (19.6, 19.6)                                  # 0.4 s before the stop point
+    on_time = score_set(s, t, 20.0 - t, CFG, fired)
+    assert not on_time["w2_miss"] and on_time["w2_lead_s"] == pytest.approx(0.4)
+    late = score_set(s, t, 20.0 - t, CFG, fired, lag_s=0.55)
+    assert late["w2_miss"] and late["w1_miss"]            # the board shows it after the stop point
+    assert score_set(s, t, 20.0 - t, CFG, (10.0, 12.0), lag_s=0.55)["w2_lead_s"] == pytest.approx(9.45)

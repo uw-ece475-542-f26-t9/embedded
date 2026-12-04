@@ -32,8 +32,9 @@ import numpy as np
 from .session import Health, Session, longest_nan_run, longest_spacing
 
 SYNC = b"\xa5\x5a"
-STATUS, EMG, IMU, TURN, REP, FEAT = 0x01, 0x02, 0x03, 0x04, 0x05, 0x06
-FRAME_NAMES = {STATUS: "status", EMG: "emg", IMU: "imu", TURN: "turn", REP: "rep", FEAT: "feat"}
+STATUS, EMG, IMU, TURN, REP, FEAT, LIFT, CAL = 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08
+FRAME_NAMES = {STATUS: "status", EMG: "emg", IMU: "imu", TURN: "turn", REP: "rep", FEAT: "feat",
+               LIFT: "lift", CAL: "cal"}   # LIFT, CAL: firmware version 2 (model v1 on the board)
 MAX_PAYLOAD = 1024
 
 STATUS_FMT = struct.Struct("<BHHHHIIII")  # 25 bytes

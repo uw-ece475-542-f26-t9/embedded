@@ -31,7 +31,7 @@ import numpy as np
 import pandas as pd
 
 from .angle import forearm_angle
-from .clean import bandpass_taps, clean_emg
+from .clean import bandpass_taps, calibration, calibration_line, clean_emg
 from .config import load_config
 from .evaluate import load_sets
 from .features import cleaner_for, find_lifts, reference
@@ -111,11 +111,33 @@ def imu_windows(sets: list, cfg: dict) -> dict:
     return {**{k: v.pop() for k, v in per.items()}, "dt": dt, "sos": sos}
 
 
+def emg_rate(sets: list, cfg: dict) -> dict:
+    """The EMG rate the pipeline cleans with: each recording's MEASURED rate (the board's ADC runs
+    ~0.16% fast: ~2003.2/s on 2026-11-20, not 2000), which sets the band-pass and jolt filter design
+    and the jolt windows. The board can't measure it per recording, so the median over the training
+    sets is fixed in the header; refuses if the windows differ between sets."""
+    from scipy import signal
+    c = cfg["clean"]
+    rates = [load_session(s.path, cfg).emg_hz for s in sets]
+    wins = {(max(1, int(0.1 * fs)), int(c["jolt_pad_s"] * fs), int(cfg["bins"]["merge_gap_s"] * fs)) for fs in rates}
+    if len(wins) != 1:
+        raise SystemExit(f"jolt windows differ between training sets: {sorted(wins)}")
+    fs = float(np.median(rates))
+    rms_n, pad_n, merge_n = wins.pop()
+    steps = {int(round(float(np.median(np.diff(load_session(s.path, cfg).imu_t))) * r)) for s, r in zip(sets, rates)}
+    if len(steps) != 1:
+        raise SystemExit(f"median IMU step (EMG samples) differs between training sets: {sorted(steps)}")
+    return {"fs": fs, "min": min(rates), "max": max(rates), "rms_n": rms_n, "pad_n": pad_n, "merge_n": merge_n,
+            "imu_step_n": steps.pop(),
+            "jolt_sos": signal.butter(2, c["jolt_hz"], fs=fs, output="sos")}
+
+
 def header(model: Warned, sets: list, cfg: dict) -> str:
     m: FatigueModel = model.model
     t, reg, pol = m.table, m.reg, model.policy
     win = imu_windows(sets, cfg)
-    fs = float(cfg["input"]["emg_hz"])
+    emg = emg_rate(sets, cfg)
+    fs = emg["fs"]
     taps = bandpass_taps(fs, cfg)
     specs = {sp.feature: sp for sp in t.specs}
     names = list(specs)
@@ -143,7 +165,11 @@ def header(model: Warned, sets: list, cfg: dict) -> str:
         "namespace model_v1 {",
         "",
         "// ---- front end: config.toml, as run by the pipeline",
-        f"constexpr float EMG_HZ = {_f(fs)};",
+        f"constexpr float EMG_HZ = {_f(cfg['input']['emg_hz'])};   // nominal",
+        f"// The EMG rate the pipeline cleans with, measured on the training sets ({emg['min']:.3f}-{emg['max']:.3f}/s:",
+        "// the board's ADC runs ~0.16% fast). The filters below are designed for it, and times are",
+        "// EMG sample index / EMG_FS.",
+        f"constexpr double EMG_FS = {emg['fs']:.6f};",
         "// Windows in IMU samples, sized (as the pipeline does) from the median IMU spacing, measured",
         f"// on the training sets: {win['dt'] * 1000:.3f} ms (the board's 8 ms IMU stamps; not 20).",
         f"constexpr int ANGLE_HANG_N = {win['ANGLE_HANG_N']};      // the \"stillest hang_s\" window",
@@ -157,7 +183,19 @@ def header(model: Warned, sets: list, cfg: dict) -> str:
         "constexpr float TREMOR_SOS[TREMOR_SECTIONS][6] = {" + ", ".join(_arr(r) for r in win["sos"]) + "};",
         *_knobs(cfg),
         "",
-        f"// Linear-phase band-pass ({len(taps)} taps, Kaiser): delay (taps-1)/2 samples. scipy.signal.firwin.",
+        "// ---- EMG cleaning (pipeline/clean.py clean_emg)",
+        "constexpr float CLIP_LOW_MV = 1.0f, CLIP_HIGH_MV = 3099.0f;   // a reading at or past these is clipped",
+        f"constexpr int JOLT_RMS_N = {emg['rms_n']};   // jolt loudness window (0.1 s), centred",
+        f"constexpr int JOLT_PAD_N = {emg['pad_n']};   // also skip this many samples either side of a jolt",
+        f"// Jolt low-pass: 2nd-order Butterworth at CLEAN_JOLT_HZ, on the centred EMG.",
+        f"constexpr int JOLT_SECTIONS = {len(emg['jolt_sos'])};",
+        "constexpr float JOLT_SOS[JOLT_SECTIONS][6] = {" + ", ".join(_arr(r) for r in emg["jolt_sos"]) + "};",
+        "// ---- per-lift features (pipeline/features.py lift_features, model.py model_rows)",
+        f"constexpr float DEAD_EMG_RATIO = {_f(cfg['lab']['pull_min_ratio'])};   // a lift under this x the resting noise: EMG dead from there on",
+        "// ---- angle bins (pipeline/bins.py find_passes)",
+        f"constexpr int BINS_MERGE_N = {emg['merge_n']};   // EMG samples: a stall this short inside a bin doesn't split a pass",
+        f"constexpr int IMU_STEP_N = {emg['imu_step_n']};   // median IMU spacing in EMG samples (added to a pass's known time)",
+        f"// Linear-phase band-pass ({len(taps)} taps, Kaiser) at EMG_FS: delay (taps-1)/2 samples. scipy.signal.firwin.",
         f"constexpr int FIR_N = {len(taps)};",
         f"constexpr float FIR[FIR_N] = {_arr(taps)};",
         "",
@@ -234,7 +272,7 @@ def ref_set(s, model: Warned, cfg: dict, out: Path) -> dict:
     ses = load_session(s.path, cfg)
     # Inputs exactly as the pipeline decoded them (times on the EMG clock), so the port is checked
     # on the algorithm, not on the file parser (the board has its own).
-    pd.DataFrame({"t_s": ses.imu_t, "ax_g": ses.accel[:, 0], "ay_g": ses.accel[:, 1], "az_g": ses.accel[:, 2],
+    pd.DataFrame({"t_s": ses.imu_t, "emg_index": np.round(ses.imu_t * ses.emg_hz).astype(np.int64), "ax_g": ses.accel[:, 0], "ay_g": ses.accel[:, 1], "az_g": ses.accel[:, 2],
                   "gx_dps": ses.gyro[:, 0], "gy_dps": ses.gyro[:, 1], "gz_dps": ses.gyro[:, 2]}).to_csv(
         out / "0_imu.csv", index=False, float_format="%.9g")
     pd.DataFrame({"emg_mv": ses.emg}).to_csv(out / "0_emg_raw.csv", index=False, float_format="%.9g")
@@ -242,23 +280,24 @@ def ref_set(s, model: Warned, cfg: dict, out: Path) -> dict:
     cleaner = cleaner_for(s.path, s.participant, cfg)
     t_emg = np.arange(len(cl.emg)) / cl.fs
     pd.DataFrame({"t_s": t_emg, "emg_mv": cl.emg, "skip": cl.skip.astype(int)}).to_csv(
-        out / "1_emg_clean.csv", index=False, float_format="%.6g")
+        out / "1_emg_clean.csv", index=False, float_format="%.9g")
     pd.DataFrame({"t_s": track.t, "angle_deg": track.angle_deg, "rate_dps": track.rate_dps,
                   "direction": track.direction}).to_csv(out / "2_angle.csv", index=False, float_format="%.9g")
     known = np.flatnonzero(~np.isnan(track.angle_deg))
     (out / "2_angle_info.json").write_text(json.dumps({
         "hang_index": int(known[0]) if len(known) else None,     # first sample with an angle (the stillest window)
-        "hang_known_s": None if np.isnan(track.hang_known_s) else float(track.hang_known_s)}, indent=1))
+        "hang_known_s": None if np.isnan(track.hang_known_s) else float(track.hang_known_s),
+        "emg_hz": float(ses.emg_hz)}, indent=1))   # this recording's measured rate: times = EMG index / it
     lifts = find_lifts(track, ses.gyro, cfg)
     pd.DataFrame([asdict(lf) for lf in lifts]).to_csv(out / "3_lifts.csv", index=False, float_format="%.9g")
     passes = find_passes(cl, track, cfg)
     pd.DataFrame([{k: v for k, v in asdict(p).items() if k != "weights"} for p in passes]).to_csv(
-        out / "4_passes.csv", index=False, float_format="%.6g")
+        out / "4_passes.csv", index=False, float_format="%.9g")
     ref = reference(ses, cfg, cleaner)
     rows = [{"bin_deg": b, "freq_hz": f, "power": v} for b, spec in ref.spectra.items()
             for f, v in zip(ref.freqs, spec)]
     pd.DataFrame(rows).to_csv(out / "5_baseline_bins.csv", index=False, float_format="%.6g")
-    model_rows(s, cfg).to_csv(out / "6_features.csv", index=False, float_format="%.6g")
+    model_rows(s, cfg).to_csv(out / "6_features.csv", index=False, float_format="%.9g")
 
     r = m.table.filtered(s)
     for c in m.table.columns:
@@ -280,18 +319,17 @@ def ref_set(s, model: Warned, cfg: dict, out: Path) -> dict:
     mod["warn_2rep"], mod["warn_1rep"] = w[:, 0].astype(int), w[:, 1].astype(int)
     if s.stop_s is not None:
         mod["true_seconds_left"] = np.maximum(s.stop_s - r.t_known.to_numpy(), 0.0)
-    mod.to_csv(out / "7_model.csv", index=False, float_format="%.7g")
+    mod.to_csv(out / "7_model.csv", index=False, float_format="%.9g")
     fired = model.policy.fire_times(r.t_known.to_numpy(), pred)
     info = {"set": s.name, "lifts": len(lifts), "passes": len(passes), "model_rows": len(mod),
             "warn_2rep_s": fired[0], "warn_1rep_s": fired[1],
             "labels": {"set_start_s": s.set_start_s, "stop_point_s": s.stop_s, "failure_s": s.failure_s}}
     (out / "8_warnings.json").write_text(json.dumps(info, indent=1))
-    if cleaner is not None:
-        (out / "0_rest_cleaner.json").write_text(json.dumps({
-            "from": f"{s.participant}_rest.bin", "lines_hz": [float(x) for x in cleaner.lines_hz],
-            "halfwidth_hz": cleaner.halfwidth_hz, "share": cleaner.share, "band_hz": list(cleaner.band),
-            "nfft": cfg["clean"]["nfft"], "noise_psd": None if cleaner.noise is None else [float(v) for v in cleaner.noise]},
-            indent=1))
+    rest = s.path.with_name(f"{s.participant}_rest.bin")
+    if rest.exists():   # the board's rest calibration, exactly as the lab kit computes and sends it
+        cal = calibration(load_session(rest, cfg), cfg)
+        (out / "0_rest_cleaner.json").write_text(json.dumps({"from": rest.name, **cal}, indent=1))
+        (out / "0_calibration_line.txt").write_text(calibration_line(cal))
     return info
 
 
@@ -304,7 +342,7 @@ and fix the first stage that differs before looking at later ones):
 | file | stage | per |
 |---|---|---|
 | `0_imu.csv`, `0_emg_raw.csv` | the INPUTS, as the pipeline decoded the `.bin`: IMU (s on the EMG clock, g, deg/s) and raw EMG (mV, one row per sample at EMG_HZ) | sample |
-| `0_rest_cleaner.json` | lines dropped and noise spectrum, from the person's rest recording (a calibration step on the device) | person |
+| `0_rest_cleaner.json`, `0_calibration_line.txt` | the rest calibration (lines to redraw, noise spectrum, resting noise), from the person's rest recording: computed on the laptop by the lab kit and sent to the board as that one line | person |
 | `1_emg_clean.csv` | band-passed EMG (mV) on the recording's clock, and skipped samples (jolts) | EMG sample |
 | `2_angle.csv`, `2_angle_info.json` | forearm angle from hanging (empty = not known), its rate, lifting/lowering; where hanging was found and when it was fixed | IMU sample |
 | `3_lifts.csv` | lifts: start/end, top angle, peak speed, tremor | lift |

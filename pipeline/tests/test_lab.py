@@ -646,3 +646,18 @@ def test_set_1_carries_the_form_gate_record(sim, tmp_path):
     truth = json.loads((sim / "P01_set1_truth.json").read_text())
     session(sim, tmp_path, "set1", enter_times=[flicks_seen(sim, "set1"), truth["stop_point_s"] + 2]).run("set1")
     assert json.loads((tmp_path / "P01_set1.json").read_text())["form_gate"]["cues"]["swing"] == 3
+
+
+def test_rest_calibration_is_saved_and_sent_to_the_board_as_one_checked_line(sim, tmp_path):
+    from pipeline.capture import crc16
+    ses = session(sim, tmp_path, "rest")
+    ses.run("rest")
+    ses.send_calibration(recompute=True)
+    cal = json.loads((tmp_path / "P01_calibration.json").read_text())
+    assert 60.0 in cal["lines_hz"] and len(cal["noise_psd"]) == CFG["clean"]["nfft"] // 2 + 1 and cal["noise_mv"] > 0
+    line = ses.rec.port.written[-1].decode()
+    assert line.startswith("CAL1 ") and line.endswith("\n")
+    body, crc = line.rstrip("\n").rsplit(" ", 1)
+    assert int(crc, 16) == crc16(body.encode())
+    fields = body.split()
+    assert float(fields[1]) == pytest.approx(cal["noise_mv"]) and int(fields[2]) == len(cal["lines_hz"])

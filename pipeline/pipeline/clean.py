@@ -279,3 +279,27 @@ def alias_check(rest: Session, rest_alt: Session, cfg: dict) -> dict:
                         f"in): {', '.join(f'{f:g} Hz' for f in moved)}. Move or unplug nearby devices, redo both "
                         "rest recordings")
     return {"moved_hz": moved, "stayed_hz": stayed, "problems": problems}
+
+
+# ------------------------------------------------------------------ rest calibration for the board
+
+
+def calibration(rest: Session, cfg: dict) -> dict:
+    """What the firmware's features need from the person's rest recording, computed on the laptop
+    (2026-12-03: the board doesn't run the rest check itself): the lines to redraw (hum and any found
+    in the rest recording), the noise spectrum to subtract, and the resting noise RMS (the dead-EMG
+    floor). The same numbers the pipeline's features use (SpectrumCleaner and rest_noise)."""
+    rc = rest_check(rest, cfg)
+    cl = rc.cleaner(cfg)
+    return {"lines_hz": [float(x) for x in cl.lines_hz], "halfwidth_hz": cl.halfwidth_hz, "share": cl.share,
+            "band_hz": list(cl.band), "nfft": cfg["clean"]["nfft"],
+            "noise_psd": [float(v) for v in cl.noise], "noise_mv": rc.noise_mv}
+
+
+def calibration_line(cal: dict) -> str:
+    """One text line for the board: CAL1 <noise_mv> <n lines> <lines Hz...> <n psd> <psd...> <crc16 hex>
+    The CRC-16 (capture.h's) covers everything before it, so the board can refuse a garbled line."""
+    from .capture import crc16
+    body = " ".join(["CAL1", f"{cal['noise_mv']:.9g}", str(len(cal["lines_hz"])), *(f"{x:.9g}" for x in cal["lines_hz"]),
+                     str(len(cal["noise_psd"])), *(f"{v:.9g}" for v in cal["noise_psd"])])
+    return f"{body} {crc16(body.encode()):04x}\n"

@@ -8,7 +8,7 @@ a 2 s up / 2 s down tempo. This only proves the pipeline works; it says
 nothing about real muscle.
 
     python tools/simulate_recording.py --out /tmp/sim
-    python tools/fatigue_features.py /tmp/sim
+    python -m pipeline.quality /tmp/sim   (from the pipeline repo)
 """
 
 from __future__ import annotations
