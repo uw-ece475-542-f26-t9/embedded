@@ -61,7 +61,7 @@ def main() -> None:
             if floor is None:   # the floor: median of the first 3 s (keep the arm relaxed)
                 early.append(rms)
                 if len(early) * args.every >= 3:
-                    floor = float(np.median(early[2:]))
+                    floor = max(float(np.median(early[2:])), 1e-3)   # a flat input (pin tied to a rail) gives 0
                     print(f"  floor {floor:.1f} mV. Now flex.")
                 continue
             bar = "#" * int(min(rms / args.full_scale, 1) * 40)
