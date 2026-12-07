@@ -34,6 +34,8 @@
 #define IMU_CHAR_UUID      "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 #define EMG_CHAR_UUID      "53e27fb3-6de1-4f27-8303-d663c79b818b"
 #define REP_CHAR_UUID      "65719722-b91f-43b3-adbc-7c455a80c50c"
+#define CONTROL_CHAR_UUID  "6ea4a8f9-f607-48e5-9fee-31dd5c8f10e9"
+#define LIFT_CHAR_UUID     "d1cb6c95-991f-4973-8bdf-d257c69b0c1c"
 
 #ifndef EMG_PIN
 #define EMG_PIN            1    // XIAO A0 / D0 (the dev kit used in sensor testing had RAW on GPIO 4)
@@ -51,7 +53,25 @@
 BLECharacteristic *imuChar;
 BLECharacteristic *emgChar;
 BLECharacteristic *repChar;
+BLECharacteristic *controlChar;
+BLECharacteristic *liftChar;
 volatile bool connected = false;
+
+// ---- Exercise state
+
+// The board idles until the app starts an exercise: the app writes CONTROL_START (1) to the control
+// characteristic when the user taps Start, and CONTROL_STOP (0) when the set ends (n / e on serial do
+// the same). Idle means sensors off (ADC stopped, IMU asleep), no model, no streaming and the CPU at
+// 80 MHz, while BLE stays up so the app can start it. It also idles after IDLE_AFTER_MS without a
+// lift. The characteristic reads and notifies the state (1 exercising, 0 idle).
+// Capture mode never idles: the lab kit needs the sensors running and sends SET / END itself.
+constexpr uint8_t CONTROL_STOP = 0, CONTROL_START = 1;
+constexpr uint32_t IDLE_AFTER_MS = 5 * 60 * 1000;
+constexpr uint32_t IDLE_CPU_MHZ = 80, ACTIVE_CPU_MHZ = 240;
+bool exercising = false;
+volatile int pendingControl = -1;  // set by the BLE task, acted on in loop()
+uint32_t lastActivityMs = 0;
+uint32_t lastImuReadUs = 0;
 
 Adafruit_MPU6050 mpu;
 bool imuFound = false;
@@ -78,6 +98,14 @@ float lastTopDeg = NAN;
 float lastSecondsLeft = NAN;  // NaN until the first prediction of the set
 bool warn2 = false, warn1 = false;
 Preferences prefs;
+
+// Only notes the command: the BLE task mustn't touch the sensors or the model.
+class ControlCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) override {
+    String v = c->getValue();
+    if (v.length() >= 1) pendingControl = (uint8_t)v[0] == CONTROL_STOP ? CONTROL_STOP : CONTROL_START;
+  }
+};
 
 class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer *server) override {
@@ -285,12 +313,52 @@ void sendReps(uint32_t now) {
   if (connected) repChar->notify();
 }
 
+// Model v1's measurements of one lift, for the app (the rep packet has the prediction). 19 bytes, so
+// it fits the default BLE packet. Little-endian; a missing value (NaN) is 0xFFFF / 0x8000:
+//   [0..1]   u16 lift number in the set
+//   [2]      flags: bit 0 baseline lift (one of the set's first 3), bit 1 EMG usable on this lift,
+//            bit 2 EMG dead (no EMG features for the rest of the set), bit 3 hanging angle found,
+//            bit 4 something in the pipeline ran out of room
+//   [3..4]   i16 top angle (0.1 deg)
+//   [5..6]   u16 peak turning speed (0.1 deg/s)
+//   [7..8]   u16 EMG RMS (0.1 mV)
+//   [9..10]  u16 EMG middle frequency vs the first 3 lifts (x1000)
+//   [11..12] u16 EMG loudness vs the first 3 lifts (x1000)
+//   [13..14] i16 speed loss vs the first 3 lifts (x1000)
+//   [15..16] i16 top angle change vs the first 3 lifts (0.1 deg)
+//   [17..18] u16 tremor vs the first 3 lifts (x1000)
+void putScaledU16(uint8_t *p, float v, float scale) {
+  putU16(p, isnan(v) ? 0xFFFF : (uint16_t)fminf(fmaxf(lroundf(v * scale), 0), 65534));
+}
+
+void putScaledI16(uint8_t *p, float v, float scale) {
+  putI16(p, isnan(v) ? INT16_MIN : (int16_t)fminf(fmaxf(lroundf(v * scale), -32767), 32767));
+}
+
+void sendLift(const features_v1::Row &r) {
+  uint8_t pkt[19];
+  putU16(pkt, liftsInSet);
+  pkt[2] = (r.isBaseline ? 1 : 0) | (r.emgOk == 1.0f ? 2 : 0) | (isnan(r.emgOk) ? 4 : 0) |
+           (pipeline->hangKnown() ? 8 : 0) | (pipeline->overflowed() ? 16 : 0);
+  putScaledI16(pkt + 3, r.topDeg, 10);
+  putScaledU16(pkt + 5, r.peakDps, 10);
+  putScaledU16(pkt + 7, r.rmsMv, 10);
+  putScaledU16(pkt + 9, r.mdfRatio, 1000);
+  putScaledU16(pkt + 11, r.loudRatio, 1000);
+  putScaledI16(pkt + 13, r.speedLoss, 1000);
+  putScaledI16(pkt + 15, r.topChange, 10);
+  putScaledU16(pkt + 17, r.tremorRatio, 1000);
+  liftChar->setValue(pkt, sizeof(pkt));
+  if (connected) liftChar->notify();
+}
+
 void startHapticAlert();
 
 // A lift from model v1. Baseline lifts (the set's first 3) get no prediction: they're what the
 // rest is compared with.
 void BoardObserver::row(const features_v1::Row &r) {
   liftsInSet++;
+  lastActivityMs = millis();
   lastTopDeg = r.topDeg;
   if (!r.isBaseline) return;  // the prediction() call that follows does the rest
   LOGF("Lift %u: baseline (%u of %d), top %.0f deg, peak %.0f deg/s, emg %.1f mV\n", liftsInSet, liftsInSet,
@@ -298,6 +366,7 @@ void BoardObserver::row(const features_v1::Row &r) {
 #if CAPTURE_MODE
   sendLiftFrame(r, nullptr);
 #endif
+  sendLift(r);
   sendReps(millis());
 }
 
@@ -319,6 +388,7 @@ void BoardObserver::prediction(const features_v1::Row &r, const predict_v1::Outp
 #if CAPTURE_MODE
   sendLiftFrame(r, &o);
 #endif
+  sendLift(r);
   sendReps(millis());
 }
 
@@ -336,11 +406,51 @@ void endSet() {
   if (pipeline) pipeline->endSet();
 }
 
+void sendState() {
+  uint8_t state = exercising ? CONTROL_START : CONTROL_STOP;
+  controlChar->setValue(&state, 1);
+  if (connected) controlChar->notify();
+}
+
+// Wakes the sensors (if idle) and starts a new set.
+void startExercise() {
+#if !CAPTURE_MODE
+  if (!exercising) {
+    setCpuFrequencyMhz(ACTIVE_CPU_MHZ);
+    if (imuFound) {
+      mpu.enableSleep(false);
+      delay(50);  // the gyro settles
+    }
+    if (emgFound) emgAdc.resume();
+    lastImuReadUs = micros();  // the rep counter mustn't integrate across the idle time
+    LOGLN("Exercise started: sensors on");
+  }
+#endif
+  exercising = true;
+  lastActivityMs = millis();
+  startSet();
+  sendState();
+}
+
+// Ends the set and, except in capture mode, idles.
+void stopExercise(const char *why) {
+  endSet();
+#if !CAPTURE_MODE
+  if (exercising) {
+    exercising = false;
+    if (emgFound) emgAdc.pause();
+    if (imuFound) mpu.enableSleep(true);
+    setCpuFrequencyMhz(IDLE_CPU_MHZ);
+    LOGF("Idle (%s): sensors off until the app starts an exercise\n", why);
+  }
+#endif
+  sendState();
+}
+
 void readImu(uint32_t now) {
-  static uint32_t lastReadUs = micros();
   uint32_t nowUs = micros();
-  float dt = (nowUs - lastReadUs) / 1e6f;
-  lastReadUs = nowUs;
+  float dt = (nowUs - lastImuReadUs) / 1e6f;
+  lastImuReadUs = nowUs;
 
   sensors_event_t accel, gyro, temp;
   mpu.getEvent(&accel, &gyro, &temp);
@@ -456,11 +566,12 @@ void printInfo() {
     LOGF("  this set: %s, %u lifts, hanging %s%s\n", pipeline->active() ? "running" : "not started", liftsInSet,
          pipeline->hangKnown() ? "found" : "not found yet", pipeline->overflowed() ? ", SOMETHING OVERFLOWED" : "");
   }
+  LOGF("  state: %s\n", exercising ? "exercising" : "idle (the app's Start, or n, wakes it)");
   LOGF("  sensors: EMG %s, IMU %s, haptic %s. Free: %u KB RAM, %u KB PSRAM\n", emgFound ? "ok" : "missing",
        imuFound ? "ok" : "missing", hapticFound ? "ok" : "missing", (unsigned)(ESP.getFreeHeap() / 1024),
        (unsigned)(ESP.getFreePsram() / 1024));
-  LOGLN("  serial commands (then Enter): i = this info, h = test the haptic alert, n = start a new set,");
-  LOGLN("                                e = end the set, CAL1 ... = the lab kit's calibration line");
+  LOGLN("  serial commands (then Enter): i = this info, h = test the haptic alert, n = start exercising (a new set),");
+  LOGLN("                                e = end the set and idle, CAL1 ... = the lab kit's calibration line");
 }
 
 // The person's rest calibration, from the lab kit (one CAL1 line), kept across reboots.
@@ -494,10 +605,10 @@ void handleLine(const char *line, size_t n) {
     emgAdc.setRate((uint32_t)atol(line + 5));
 #endif
   } else if (strcmp(line, "SET") == 0 || strcmp(line, "n") == 0) {
-    startSet();
+    startExercise();
     LOGLN("New set");
   } else if (strcmp(line, "END") == 0 || strcmp(line, "e") == 0) {
-    endSet();
+    stopExercise("set ended");
     LOGLN("Set ended");
   } else if (strcmp(line, "i") == 0) {
     printInfo();
@@ -574,7 +685,8 @@ void setup() {
   BLEServer *server = BLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks());
 
-  BLEService *service = server->createService(SERVICE_UUID);
+  // 5 characteristics at up to 3 handles each, plus the service: more than the library's default 15.
+  BLEService *service = server->createService(BLEUUID(SERVICE_UUID), 32);
   imuChar = service->createCharacteristic(
       IMU_CHAR_UUID, BLECharacteristic::PROPERTY_NOTIFY);
   emgChar = service->createCharacteristic(
@@ -582,6 +694,14 @@ void setup() {
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   repChar = service->createCharacteristic(
       REP_CHAR_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  controlChar = service->createCharacteristic(
+      CONTROL_CHAR_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE |
+          BLECharacteristic::PROPERTY_NOTIFY);
+  controlChar->setCallbacks(new ControlCallbacks());
+  liftChar = service->createCharacteristic(
+      LIFT_CHAR_UUID,
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
 
   service->start();
@@ -593,9 +713,15 @@ void setup() {
   }
   prefs.begin("fatigue", false);
   loadCalibration();
-#if !CAPTURE_MODE
-  startSet();  // normal use: a set from boot (n starts a new one); the lab kit sends SET / END instead
+  lastImuReadUs = micros();
+#if CAPTURE_MODE
+  exercising = true;  // the lab kit sends SET / END; the sensors stay on
+#else
+  // Normal use: idle until the app starts an exercise. The sensors started above, so turn them off.
+  exercising = true;
+  stopExercise("waiting for the app");
 #endif
+  sendState();
   sendReps(millis());
 
   BLEAdvertising *adv = BLEDevice::getAdvertising();
@@ -610,6 +736,37 @@ void setup() {
 }
 
 void loop() {
+  int control = pendingControl;
+  if (control >= 0) {
+    pendingControl = -1;
+    if (control == CONTROL_START) {
+      startExercise();
+      LOGLN("App: start exercise");
+    } else {
+      stopExercise("the app ended the set");
+    }
+  }
+  readCommands();
+  updateHaptic(millis());
+
+  if (!exercising) {
+    // Idle: nothing to sample. Sleeping in delay() lets the CPU halt between BLE events.
+    static uint32_t lastIdleLogMs = 0;
+    if (millis() - lastIdleLogMs >= 10000) {
+      lastIdleLogMs = millis();
+      LOGF("t=%lu idle, waiting for the app's Start%s\n", millis(), connected ? " [connected]" : "");
+    }
+    delay(20);
+    return;
+  }
+
+#if !CAPTURE_MODE
+  if (millis() - lastActivityMs >= IDLE_AFTER_MS) {
+    stopExercise("no lifts for 5 minutes");
+    return;
+  }
+#endif
+
   emgAdc.poll(onEmgSample);
 
   uint32_t now = millis();
@@ -626,9 +783,6 @@ void loop() {
   }
 
   if (pipeline) pipeline->pump();  // the bins stage's backlog, a slice per loop
-
-  updateHaptic(millis());
-  readCommands();
 
 #if CAPTURE_MODE
   if (now - lastStatusMs >= 1000) {

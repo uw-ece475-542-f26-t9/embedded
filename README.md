@@ -31,9 +31,19 @@ Open `firmware/fatigue_sensor/fatigue_sensor.ino` in the Arduino IDE with the
 - **BLE** IMU and EMG packets are unchanged. The rep packet grew from 8 to
   12 bytes with the model's output (below); apps that read only the first 8
   still work. See `mobile-app/lib/wearable/protocol.dart`.
-- **Serial monitor** (115200): a status line every second, a line per lift,
-  and commands (then Enter): `i` model and sensor info, `h` test the haptic
-  alert, `n` start a new set, `e` end the set.
+- **Idle until the app starts an exercise.** The board boots idle: ADC stopped, IMU asleep, no model
+  or streaming, CPU at 80 MHz, with BLE still advertising and connectable. The app's **Start** writes
+  `1` to the control characteristic (`6ea4a8f9-f607-48e5-9fee-31dd5c8f10e9`): the sensors wake and a
+  new set starts for the model. **End set** writes `0`: the set ends and the board idles. It also
+  idles after 5 minutes without a lift. The characteristic reads / notifies the state (1 exercising,
+  0 idle). Capture mode never idles (the lab kit needs the sensors on).
+- **Lift characteristic** (`d1cb6c95-991f-4973-8bdf-d257c69b0c1c`, notify): model v1's measurements
+  of each lift for the app (top angle, peak speed, EMG RMS, and vs the first 3 lifts: EMG middle
+  frequency, loudness, speed loss, top-angle change, tremor; EMG usable / dead). Layout in the
+  comment above `sendLift()`.
+- **Serial monitor** (115200): a status line every second while exercising (every 10 s while idle),
+  a line per lift, and commands (then Enter): `i` model and sensor info, `h` test the haptic alert,
+  `n` start exercising (a new set), `e` end the set and idle.
 
 ## On-device fatigue model (model v1)
 
@@ -56,8 +66,8 @@ Per lift, the ESP32 predicts the **seconds until form breaks down** (the stop po
 - **Calibration:** the lab kit computes the person's rest calibration (hum / interference lines, noise
   spectrum, resting noise) from the rest recording and sends it as one `CAL1 ...` line. The board keeps
   it in flash across reboots; `i` shows it.
-- **Sets:** the lab kit sends `SET` / `END` around each set (capture mode). In normal use a set starts
-  at boot; `n` starts a new one, `e` ends it.
+- **Sets:** the lab kit sends `SET` / `END` around each set (capture mode). In normal use the app's
+  Start / End set (or `n` / `e`) start and end each set.
 - **Output:** serial log per lift; BLE rep packet bytes 4-11: u16 lifts this set, u16 last top angle
   × 10, u16 seconds left × 10 (`0xFFFF` before the first prediction), u8 reserved (`0xFF`), u8 flags
   (bit 0 2-rep warning, bit 1 1-rep warning, bit 2 calibrated); a LIFT frame per lift in capture mode.

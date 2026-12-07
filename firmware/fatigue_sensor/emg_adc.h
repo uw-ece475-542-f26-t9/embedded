@@ -97,7 +97,7 @@ class EmgAdc {
   // is how many of the 4 raw readings behind it were at 0 or 4095.
   template <typename F>
   void poll(F onSample) {
-    if (!handle) return;
+    if (!handle || paused) return;
     uint32_t bytes = 0;
     while (adc_continuous_read(handle, readBuf, sizeof(readBuf), &bytes, 0) == ESP_OK) {
       uint32_t n = 0;
@@ -136,6 +136,26 @@ class EmgAdc {
     return false;
   }
 
+  // Stops sampling while the board idles, and starts it again. samples() carries on from where it
+  // was, so stamps keep counting up; what the driver held from before the pause is dropped.
+  void pause() {
+    if (!handle || paused) return;
+    adc_continuous_stop(handle);
+    paused = true;
+  }
+
+  bool resume() {
+    if (!handle) return false;
+    if (!paused) return true;
+    adc_continuous_flush_pool(handle);
+    phase = 0;
+    clipped = 0;
+    paused = false;
+    return adc_continuous_start(handle) == ESP_OK;
+  }
+
+  bool isPaused() const { return paused; }
+
   uint32_t adcHz() const { return rate; }
   uint32_t outHz() const { return rate / DECIMATION; }
 
@@ -171,5 +191,6 @@ class EmgAdc {
   uint32_t phase = 0;
   uint8_t clipped = 0;
   uint32_t outCount = 0;
+  bool paused = false;
   volatile uint32_t overflowCount = 0;
 };
