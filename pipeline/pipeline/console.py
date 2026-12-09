@@ -11,8 +11,12 @@ large text; type into the box at the bottom and press Enter (exactly what you'd 
 go, skip, clean, s / d / p / b, r / x, a weight, a note, or just Enter). STOP = Ctrl-C (a recording in
 progress is saved; run the same command again to carry on).
 
+The whole session is also saved raw, every byte from the board, start to finish: <P>_full_<date-time>.bin in the
+data folder (~30 MB an hour). Nothing the kit does (a redo, a stop) can lose it.
+
 Status lights (last ~1 s):
-  EMG     green: signal moving; red: flat (no contact / dead pad) or stuck at a rail (0 or 3.1 V)
+  EMG     green: signal moving; red: flat (no contact / dead pad), stuck at a rail (0 or 3.1 V), or DEAD (moving):
+          the arm is curling but the EMG is under 3x resting noise (bridged electrodes: re-prep the pads)
   IMU     green: ~50 readings/s and the accelerometer reads ~1 g; red: stopped or nonsense
   STREAM  frames arriving; ADC overflows / dropped frames from the board's STATUS frames
 """
@@ -21,6 +25,8 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
+from pathlib import Path
 import queue
 import sys
 import threading
@@ -30,9 +36,13 @@ from collections import deque
 import numpy as np
 
 from .capture import EMG, EMG_HEAD, IMU, IMU_FMT, STATUS, STATUS_FMT, FrameReader
-from .config import load_config
+from .config import ROOT, load_config
 from .lab import COLD_STEPS, MAIN_STEPS, STEPS, Recorder, Session, Sound, open_port, probe
 
+from scipy.signal import butter, sosfilt
+
+BAND_SOS = butter(4, [20, 450], "band", fs=2000, output="sos")
+DEAD_RATIO = 3.0   # = lab.pull_min_ratio: the model's dead-EMG rule
 BIG = ("Helvetica", 22)
 HUGE = ("Helvetica", 30, "bold")
 MONO = ("Menlo", 20)
@@ -42,8 +52,11 @@ class SharedPort:
     """Reads the real port all the time. The kit reads from a buffer of the latest bytes (it drains
     old data itself before each recording); the live view decodes everything."""
 
-    def __init__(self, port, keep_bytes: int = 1 << 16):
+    def __init__(self, port, keep_bytes: int = 1 << 16, full_path: Path | None = None):
         self.port, self.keep = port, keep_bytes
+        # The whole session, raw, every byte the board sends, from start to finish (rests, prompts, redone takes):
+        # the first rule of collection is to keep the full recording. Read it like any capture file.
+        self.full = open(full_path, "ab", buffering=0) if full_path else None
         self.buf = bytearray()
         self.lock = threading.Lock()
         self.reader = FrameReader()
@@ -87,6 +100,8 @@ class SharedPort:
             data = self.port.read(4096)
             if not data:
                 continue
+            if self.full:
+                self.full.write(data)
             with self.lock:
                 self.buf += data
                 if len(self.buf) > self.keep:
@@ -167,9 +182,13 @@ def main() -> None:
     ap.add_argument("participant")
     ap.add_argument("--cold", action="store_true", help="script 1: the cold pulls")
     ap.add_argument("--only", choices=STEPS)
+    ap.add_argument("--steps", nargs="+", choices=STEPS, help="just these steps, in order (e.g. set3 pull3: the pull "
+                                                               "starts on its own after the set, as in a session)")
     ap.add_argument("--weight-lb", type=float)
     ap.add_argument("--port")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--data-dir", help="where recordings go (default: recordings/). Redo sessions use their own "
+                                       "folder (e.g. recordings_v2) so nothing from the first session is touched")
     args = ap.parse_args()
 
     cfg = load_config()
@@ -178,11 +197,15 @@ def main() -> None:
     if not frames:
         sys.exit("No capture frames from the board: " + ("flash the capture build (CAPTURE_MODE=1)." if other.strip()
                                                           else "check the cable / port / power."))
-    port = SharedPort(raw)
+    data_dir = Path(args.data_dir) if args.data_dir else ROOT / cfg["lab"]["data_dir"]
+    data_dir.mkdir(parents=True, exist_ok=True)
+    full = data_dir / f"{args.participant}_full_{time.strftime('%Y-%m-%d_%H%M%S')}.bin"
+    port = SharedPort(raw, full_path=full)
+    print(f"Saving the whole session raw to {full}")
     sound = Sound(cfg, enabled=not args.quiet)
     rec = Recorder(port, cfg, sound)
     rec.enter = GuiEnter()
-    steps = COLD_STEPS if args.cold else MAIN_STEPS
+    steps = args.steps or (COLD_STEPS if args.cold else MAIN_STEPS)
     what = "Cold pulls" if args.cold else "The session"
 
     # ---- window
@@ -282,7 +305,7 @@ def main() -> None:
     def run():
         sys.stdout = Out(q)
         try:
-            Session(args.participant, cfg, rec, sound, weight_lb=args.weight_lb,
+            Session(args.participant, cfg, rec, sound, weight_lb=args.weight_lb, data_dir=args.data_dir,
                     wait=rec.enter.wait).walk(args.only, steps)
             print(f"\n  {what} done. You can close this window.")
         except KeyboardInterrupt:
@@ -293,6 +316,13 @@ def main() -> None:
             print(f"\n  ERROR: {type(e).__name__}: {e}")
     worker["thread"] = threading.Thread(target=run, daemon=True)
     worker["thread"].start()
+
+    def rest_floor() -> float:
+        """This person's resting EMG noise (mV), from the calibration the kit saves after the rest step."""
+        try:
+            return float(json.loads((data_dir / f"{args.participant}_calibration.json").read_text())["noise_mv"])
+        except Exception:
+            return 1.0
 
     def set_light(name, ok, text):
         light[name].configure(bg="#16a34a" if ok else "#dc2626", text=text)
@@ -314,8 +344,22 @@ def main() -> None:
         if len(r) > 500:
             sd, m = float(np.std(r)), float(np.mean(r))
             rail = m < 50 or m > 3050
-            set_light("EMG", sd > 0.3 and not rail,
-                      f"EMG {'RAIL' if rail else 'FLAT' if sd <= 0.3 else 'ok'} {sd:.1f}")
+            # dead while moving: the arm is curling but the 20-450 Hz EMG is under DEAD_RATIO x resting noise (the
+            # model's dead-EMG rule). Caught the mid-set dropouts of 2026-12-08 (bridged electrodes, ~0.7 mV).
+            seg = r[-int(0.5 * port.emg_hz):]
+            band = float(np.sqrt(np.mean(sosfilt(BAND_SOS, seg - seg.mean())[200:] ** 2)))
+            imu = list(port.imu)[-10:]
+            moving = bool(imu) and max(float(np.linalg.norm(v[4:7])) for v in imu) > 40
+            floor = rest_floor()
+            dead = moving and band < DEAD_RATIO * floor
+            if rail:
+                set_light("EMG", False, "EMG RAIL")
+            elif dead:
+                set_light("EMG", False, f"DEAD (moving) {band:.1f}")
+            elif sd <= 0.3:
+                set_light("EMG", False, "EMG FLAT")
+            else:
+                set_light("EMG", True, f"EMG ok {band:.0f} mV")
         else:
             set_light("EMG", False, "EMG none")
         # IMU
