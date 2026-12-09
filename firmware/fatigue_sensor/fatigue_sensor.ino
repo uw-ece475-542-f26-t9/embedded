@@ -530,7 +530,20 @@ void readImu(uint32_t now) {
 // ---- DRV2605L haptic ----
 
 // Plays the buzz patterns in warning_cues.h, a step at a time, without blocking the loop.
-constexpr uint8_t HAPTIC_TEST_STRENGTH = 60;
+constexpr uint8_t HAPTIC_TEST_STRENGTH = 60;  // of 127: 60 / 127 x 2.50 Vrms = 1.18 Vrms (see below)
+
+// The LRA (Vybronics VLV101040A) is wide-band, and its datasheet says drivers that track resonance
+// ("auto-resonance") can't be used with it. The DRV2605L's LRA mode does that unless LRA_OPEN_LOOP is
+// set, and a chip left active in that mode picks up the LRA's own motion (a knock) and keeps it
+// buzzing. So: open loop at a fixed frequency near the LRA's strongest response (~170 Hz), full
+// scale held to the LRA's 2.5 Vrms rating, and the chip in standby between buzzes.
+// Numbers from the DRV2605L datasheet (SLOS854D): equation 2 (frequency), equation 7 (RMS voltage).
+constexpr uint8_t DRV_REG_OL_LRA_PERIOD = 0x20;  // not in the Adafruit library's names
+constexpr uint8_t DRV_STANDBY = 0x40;            // mode register (0x01) bit 6
+constexpr uint8_t DRV_LRA_OPEN_LOOP = 0x01;      // control3 (0x1D) bit 0
+constexpr uint8_t HAPTIC_OL_PERIOD = 60;         // 1 / (60 x 98.49 us) = 169 Hz
+constexpr uint8_t HAPTIC_OD_CLAMP = 126;         // 21.32 mV x 126 x sqrt(1 - 169 x 800e-6) = 2.50 Vrms
+                                                 // at full scale (the chip's default, 140, is 2.78)
 
 Adafruit_DRV2605 haptic;
 bool hapticFound = false;
@@ -548,6 +561,7 @@ void playPattern(const cues::Step (&steps)[N]) {
   hapticOn = true;
   hapticSinceMs = millis();
   haptic.setRealtimeValue(HAPTIC_TEST_STRENGTH);
+  haptic.setMode(DRV2605_MODE_REALTIME);  // out of standby: plays the value above
 }
 
 // Starts one buzz; updateHaptic() ends it without blocking the loop.
@@ -567,6 +581,7 @@ void updateHaptic(uint32_t now) {
   const cues::Step &step = hapticSteps[hapticStep];
   if (hapticOn && now - hapticSinceMs >= step.onMs) {
     haptic.setRealtimeValue(0);
+    haptic.setMode(DRV2605_MODE_REALTIME | DRV_STANDBY);  // standby until the next buzz
     hapticOn = false;
     hapticSinceMs = now;
   } else if (!hapticOn && now - hapticSinceMs >= step.offMs) {
@@ -575,6 +590,7 @@ void updateHaptic(uint32_t now) {
       return;
     }
     haptic.setRealtimeValue(HAPTIC_TEST_STRENGTH);
+    haptic.setMode(DRV2605_MODE_REALTIME);  // out of standby
     hapticOn = true;
     hapticSinceMs = now;
   }
@@ -707,9 +723,13 @@ void setup() {
 
   hapticFound = haptic.begin(&Wire);
   if (hapticFound) {
+    // LRA, open loop at HAPTIC_OL_PERIOD, full scale HAPTIC_OD_CLAMP (see the haptic section).
     haptic.useLRA();
+    haptic.writeRegister8(DRV2605_REG_CLAMPV, HAPTIC_OD_CLAMP);
+    haptic.writeRegister8(DRV_REG_OL_LRA_PERIOD, HAPTIC_OL_PERIOD);
+    haptic.writeRegister8(DRV2605_REG_CONTROL3, haptic.readRegister8(DRV2605_REG_CONTROL3) | DRV_LRA_OPEN_LOOP);
     haptic.setRealtimeValue(0);
-    haptic.setMode(DRV2605_MODE_REALTIME);
+    haptic.setMode(DRV2605_MODE_REALTIME | DRV_STANDBY);  // standby until a buzz
     LOGLN("DRV2605L ready.");
   } else {
     LOGLN("DRV2605L not found at 0x5A. Haptic test disabled.");
