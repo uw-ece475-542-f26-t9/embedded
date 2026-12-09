@@ -512,7 +512,7 @@ void readImu(uint32_t now) {
 
 // The fatigue alert is HAPTIC_ALERT_PULSES pulses, HAPTIC_ALERT_GAP_MS apart.
 constexpr uint32_t HAPTIC_PULSE_MS = 300;
-constexpr uint8_t HAPTIC_TEST_STRENGTH = 20;
+constexpr uint8_t HAPTIC_TEST_STRENGTH = 60;
 constexpr uint8_t HAPTIC_ALERT_PULSES = 3;
 constexpr uint32_t HAPTIC_ALERT_GAP_MS = 1000;
 
