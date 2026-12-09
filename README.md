@@ -28,9 +28,11 @@ Open `firmware/fatigue_sensor/fatigue_sensor.ino` in the Arduino IDE with the
   records when each turning point happened, so an analysis can split
   recordings into reps.
 - **Fatigue model** (model v1) runs on every lift; see below. Build with PSRAM = OPI PSRAM.
-- **BLE** IMU and EMG packets are unchanged. The rep packet grew from 8 to
-  12 bytes with the model's output (below); apps that read only the first 8
-  still work. See `mobile-app/lib/wearable/protocol.dart`.
+- **BLE** EMG packets are unchanged. The IMU packet grew from 16 to 19 bytes with the model's forearm
+  angle from hanging (bytes 16-17, 0.1 deg, `0x8000` until it has found the arm hanging) and which way
+  it's moving (byte 18: +1 lifting, -1 lowering), for the app's live arm. The rep packet grew from 8
+  to 12 bytes with the model's output (below). Apps that read only the old lengths still work. See
+  `mobile-app/lib/wearable/protocol.dart`.
 - **Idle until the app starts an exercise.** The board boots idle: ADC stopped, IMU asleep, no model
   or streaming, CPU at 80 MHz, with BLE still advertising and connectable. The app's **Start** writes
   `1` to the control characteristic (`6ea4a8f9-f607-48e5-9fee-31dd5c8f10e9`): the sensors wake and a
@@ -42,13 +44,17 @@ Open `firmware/fatigue_sensor/fatigue_sensor.ino` in the Arduino IDE with the
   frequency, loudness, speed loss, top-angle change, tremor; EMG usable / dead). Layout in the
   comment above `sendLift()`.
 - **Serial monitor** (115200): a status line every second while exercising (every 10 s while idle),
-  a line per lift, and commands (then Enter): `i` model and sensor info, `h` test the haptic alert,
+  a line per lift, and commands (then Enter): `i` model and sensor info, `h` play the three haptic cues,
   `n` start exercising (a new set), `e` end the set and idle.
 
 ## On-device fatigue model (model v1)
 
 Per lift, the ESP32 predicts the **seconds until form breaks down** (the stop point) and raises a
-**2-rep** and a **1-rep warning**; the haptic buzzes on the 2-rep one. It is the Python pipeline
+**2-rep** and a **1-rep warning**. The haptic (`warning_cues.h`) gives a different buzz for each step:
+**2 reps left** (the 2-rep warning: two short buzzes), **1 rep left** (the 1-rep warning: one long
+buzz) and **stop** (the lift after the 1-rep warning, the last rep done: three firm buzzes), once each
+per set, silent in capture mode. `tools/host_test/warning_cues_check.cpp` checks which lift each cue
+plays on. It is the Python pipeline
 (`pipeline/`, tag `model-v1`) ported stage by stage, each stage checked on the recorded sets:
 
 | Stage | File | What it does |
@@ -70,7 +76,8 @@ Per lift, the ESP32 predicts the **seconds until form breaks down** (the stop po
   Start / End set (or `n` / `e`) start and end each set.
 - **Output:** serial log per lift; BLE rep packet bytes 4-11: u16 lifts this set, u16 last top angle
   × 10, u16 seconds left × 10 (`0xFFFF` before the first prediction), u8 reserved (`0xFF`), u8 flags
-  (bit 0 2-rep warning, bit 1 1-rep warning, bit 2 calibrated); a LIFT frame per lift in capture mode.
+  (bit 0 2-rep warning, bit 1 1-rep warning, bit 2 calibrated, bit 3 stop); a LIFT frame per lift in
+  capture mode.
 - **Timing:** the board has each prediction ~0.5 s after the pipeline's known time (it waits for a
   lift's last passes); the pipeline's report scores warnings with that delay (`eval.board_lag_s`).
 - **The rep counter** (`rep_counter.h`) still runs: its gyro bias is removed from every IMU reading, as

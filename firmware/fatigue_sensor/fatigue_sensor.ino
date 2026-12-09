@@ -12,6 +12,7 @@
 #include "emg_adc.h"
 #include "fatigue_pipeline.h"
 #include "rep_counter.h"
+#include "warning_cues.h"
 
 // 1 = binary USB capture for tools/record.py and pipeline.lab, 0 = normal text logs.
 // Can be set at build time without editing: --build-property "compiler.cpp.extra_flags=-DCAPTURE_MODE=1"
@@ -86,6 +87,7 @@ capture::EmgBlocks emgBlocks;
 
 // What the board keeps of the pipeline's output: the latest lift and prediction.
 struct BoardObserver : PipelineObserver {
+  void angle(const angle_v1::AngleSample &s);
   void row(const features_v1::Row &r);
   void prediction(const features_v1::Row &r, const predict_v1::Output &o);
 };
@@ -97,6 +99,9 @@ uint16_t liftsInSet = 0;
 float lastTopDeg = NAN;
 float lastSecondsLeft = NAN;  // NaN until the first prediction of the set
 bool warn2 = false, warn1 = false;
+cues::WarningCues warningCues;  // the haptic's 2-left / 1-left / stop cues (warning_cues.h)
+float liveAngleDeg = NAN;       // the model's forearm angle from hanging, latest IMU sample
+int8_t liveDirection = 0;       // +1 lifting, -1 lowering
 Preferences prefs;
 
 // Only notes the command: the BLE task mustn't touch the sensors or the model.
@@ -299,7 +304,8 @@ void sendReps(uint32_t now) {
   // Timestamp, lifts this set and the last lift's top angle in tenths of a degree (bytes 0-7, as
   // before), then model v1: seconds until the stop point in tenths (0xFFFF until it has a prediction),
   // a reserved byte (0xFF; was the old model's % through the set), and flags (bit 0: the 2-rep
-  // warning, bit 1: the 1-rep warning, bit 2: calibrated).
+  // warning, bit 1: the 1-rep warning, bit 2: calibrated, bit 3: stop, the lift after the 1-rep
+  // warning; see warning_cues.h).
   uint16_t left10 = isnan(lastSecondsLeft) ? 0xFFFF : (uint16_t)lroundf(fminf(lastSecondsLeft, 6000) * 10);
   uint8_t pkt[12];
   putU32(pkt, now);
@@ -307,7 +313,8 @@ void sendReps(uint32_t now) {
   putU16(pkt + 6, isnan(lastTopDeg) ? 0 : (uint16_t)lroundf(lastTopDeg * 10));
   putU16(pkt + 8, left10);
   pkt[10] = 0xFF;
-  pkt[11] = (warn2 ? 1 : 0) | (warn1 ? 2 : 0) | (pipeline && pipeline->calibrated() ? 4 : 0);
+  pkt[11] = (warn2 ? 1 : 0) | (warn1 ? 2 : 0) | (pipeline && pipeline->calibrated() ? 4 : 0) |
+            (warningCues.stopped() ? 8 : 0);
 
   repChar->setValue(pkt, sizeof(pkt));
   if (connected) repChar->notify();
@@ -352,7 +359,7 @@ void sendLift(const features_v1::Row &r) {
   if (connected) liftChar->notify();
 }
 
-void startHapticAlert();
+void playCue(cues::Cue cue);
 
 // A lift from model v1. Baseline lifts (the set's first 3) get no prediction: they're what the
 // rest is compared with.
@@ -370,21 +377,25 @@ void BoardObserver::row(const features_v1::Row &r) {
   sendReps(millis());
 }
 
+void BoardObserver::angle(const angle_v1::AngleSample &s) {
+  liveAngleDeg = s.angleDeg;
+  liveDirection = s.direction;
+}
+
 void BoardObserver::prediction(const features_v1::Row &r, const predict_v1::Output &o) {
   lastSecondsLeft = o.secondsLeft;
-  const bool newWarning = o.warn2 && !warn2;
   warn2 = o.warn2;
   warn1 = o.warn1;
-  if (newWarning) {
+  [[maybe_unused]] const cues::Cue cue = warningCues.onPrediction(o.warn2, o.warn1);
 #if !CAPTURE_MODE
-    // Data collection (capture mode) stays silent: a buzz would cue the participant and change when
-    // they stop (the label), and the motor shakes the wrist IMU. The normal build still buzzes.
-    startHapticAlert();
+  // Data collection (capture mode) stays silent: a buzz would cue the participant and change when
+  // they stop (the label), and the motor shakes the wrist IMU. The normal build still buzzes.
+  playCue(cue);
 #endif
-  }
-  LOGF("Lift %u: %.1f s to the stop point%s%s | speed loss %.2f, top %+.0f deg, tremor x%.2f, emg mdf x%.3f, "
-       "loud x%.2f\n", liftsInSet, o.secondsLeft, o.warn2 ? "  ** 2-REP WARNING **" : "",
-       o.warn1 ? "  ** 1-REP WARNING **" : "", r.speedLoss, r.topChange, r.tremorRatio, r.mdfRatio, r.loudRatio);
+  [[maybe_unused]] static const char *const cueNames[] = {"", "  ** 2 REPS LEFT **", "  ** 1 REP LEFT **", "  ** STOP **"};
+  LOGF("Lift %u: %.1f s to the stop point%s | speed loss %.2f, top %+.0f deg, tremor x%.2f, emg mdf x%.3f, "
+       "loud x%.2f\n", liftsInSet, o.secondsLeft, cueNames[cue], r.speedLoss, r.topChange, r.tremorRatio,
+       r.mdfRatio, r.loudRatio);
 #if CAPTURE_MODE
   sendLiftFrame(r, &o);
 #endif
@@ -399,6 +410,9 @@ void startSet() {
   liftsInSet = 0;
   lastTopDeg = lastSecondsLeft = NAN;
   warn2 = warn1 = false;
+  warningCues.reset();
+  liveAngleDeg = NAN;
+  liveDirection = 0;
   sendReps(millis());
 }
 
@@ -494,8 +508,10 @@ void readImu(uint32_t now) {
   sendImuFrame(stamp, a, wc);
 #endif
 
-  // Timestamp, acceleration in milli-g and gyro in tenths of a degree/s.
-  uint8_t pkt[16];
+  // Timestamp, acceleration in milli-g and gyro in tenths of a degree/s, then the model's forearm
+  // angle from hanging in tenths of a degree (0x8000 until it has found the arm hanging) and which
+  // way it's moving (+1 lifting, -1 lowering, 0 neither). Apps that read 16 bytes still work.
+  uint8_t pkt[19];
   putU32(pkt, now);
   putI16(pkt + 4,  (int16_t)(a.x * 1000));
   putI16(pkt + 6,  (int16_t)(a.y * 1000));
@@ -503,6 +519,9 @@ void readImu(uint32_t now) {
   putI16(pkt + 10, (int16_t)(wc.x * 10));
   putI16(pkt + 12, (int16_t)(wc.y * 10));
   putI16(pkt + 14, (int16_t)(wc.z * 10));
+  const bool angleKnown = pipeline && pipeline->hangKnown() && !isnan(liveAngleDeg);
+  putI16(pkt + 16, angleKnown ? (int16_t)lroundf(fminf(fmaxf(liveAngleDeg, -3000), 3000) * 10) : INT16_MIN);
+  pkt[18] = (uint8_t)(angleKnown ? liveDirection : 0);
 
   imuChar->setValue(pkt, sizeof(pkt));
   if (connected) imuChar->notify();
@@ -510,40 +529,54 @@ void readImu(uint32_t now) {
 
 // ---- DRV2605L haptic ----
 
-// The fatigue alert is HAPTIC_ALERT_PULSES pulses, HAPTIC_ALERT_GAP_MS apart.
-constexpr uint32_t HAPTIC_PULSE_MS = 300;
+// Plays the buzz patterns in warning_cues.h, a step at a time, without blocking the loop.
 constexpr uint8_t HAPTIC_TEST_STRENGTH = 60;
-constexpr uint8_t HAPTIC_ALERT_PULSES = 3;
-constexpr uint32_t HAPTIC_ALERT_GAP_MS = 1000;
 
 Adafruit_DRV2605 haptic;
 bool hapticFound = false;
-bool hapticActive = false;
-uint32_t lastHapticStartMs = 0;
-uint8_t hapticPulsesLeft = 0;
+const cues::Step *hapticSteps = nullptr;  // the pattern playing, null when quiet
+uint8_t hapticCount = 0, hapticStep = 0;
+bool hapticOn = false;
+uint32_t hapticSinceMs = 0;
 
-// Starts one buzz; updateHaptic() ends it after HAPTIC_PULSE_MS without
-// blocking the loop.
-void startHapticPulse() {
+template <size_t N>
+void playPattern(const cues::Step (&steps)[N]) {
   if (!hapticFound) return;
+  hapticSteps = steps;
+  hapticCount = N;
+  hapticStep = 0;
+  hapticOn = true;
+  hapticSinceMs = millis();
   haptic.setRealtimeValue(HAPTIC_TEST_STRENGTH);
-  lastHapticStartMs = millis();
-  hapticActive = true;
 }
 
-void startHapticAlert() {
-  hapticPulsesLeft = HAPTIC_ALERT_PULSES - 1;
-  startHapticPulse();
+// Starts one buzz; updateHaptic() ends it without blocking the loop.
+void startHapticPulse() { playPattern(cues::PULSE_PATTERN); }
+
+void playCue(cues::Cue cue) {
+  switch (cue) {
+    case cues::TWO_LEFT: playPattern(cues::TWO_LEFT_PATTERN); break;
+    case cues::ONE_LEFT: playPattern(cues::ONE_LEFT_PATTERN); break;
+    case cues::STOP: playPattern(cues::STOP_PATTERN); break;
+    case cues::NONE: break;
+  }
 }
 
 void updateHaptic(uint32_t now) {
-  if (hapticActive && now - lastHapticStartMs >= HAPTIC_PULSE_MS) {
+  if (!hapticSteps) return;
+  const cues::Step &step = hapticSteps[hapticStep];
+  if (hapticOn && now - hapticSinceMs >= step.onMs) {
     haptic.setRealtimeValue(0);
-    hapticActive = false;
-  } else if (!hapticActive && hapticPulsesLeft > 0 &&
-             now - lastHapticStartMs >= HAPTIC_ALERT_GAP_MS) {
-    hapticPulsesLeft--;
-    startHapticPulse();
+    hapticOn = false;
+    hapticSinceMs = now;
+  } else if (!hapticOn && now - hapticSinceMs >= step.offMs) {
+    if (++hapticStep >= hapticCount) {
+      hapticSteps = nullptr;  // done
+      return;
+    }
+    haptic.setRealtimeValue(HAPTIC_TEST_STRENGTH);
+    hapticOn = true;
+    hapticSinceMs = now;
   }
 }
 
@@ -551,7 +584,7 @@ void updateHaptic(uint32_t now) {
 
 void printInfo() {
   LOGLN("Fatigue model v1: core-v1 features -> Kalman filters -> straight line -> seconds to the stop point");
-  LOGF("  warnings: 2-rep and 1-rep at <= %.1f / %.1f s for %d / %d lifts in a row; haptic on the 2-rep one\n",
+  LOGF("  warnings: 2-rep and 1-rep at <= %.1f / %.1f s for %d / %d lifts in a row; haptic on both, then stop on the next lift\n",
        model_v1::WARN_THRESHOLD_S[0], model_v1::WARN_THRESHOLD_S[1], model_v1::WARN_PERSIST[0], model_v1::WARN_PERSIST[1]);
   if (!pipeline) {
     LOGLN("  NOT RUNNING: no PSRAM. Build with the XIAO_ESP32S3 PSRAM option set to OPI PSRAM.");
@@ -570,7 +603,7 @@ void printInfo() {
   LOGF("  sensors: EMG %s, IMU %s, haptic %s. Free: %u KB RAM, %u KB PSRAM\n", emgFound ? "ok" : "missing",
        imuFound ? "ok" : "missing", hapticFound ? "ok" : "missing", (unsigned)(ESP.getFreeHeap() / 1024),
        (unsigned)(ESP.getFreePsram() / 1024));
-  LOGLN("  serial commands (then Enter): i = this info, h = test the haptic alert, n = start exercising (a new set),");
+  LOGLN("  serial commands (then Enter): i = this info, h = play the three haptic cues, n = start exercising (a new set),");
   LOGLN("                                e = end the set and idle, CAL1 ... = the lab kit's calibration line");
 }
 
@@ -613,8 +646,9 @@ void handleLine(const char *line, size_t n) {
   } else if (strcmp(line, "i") == 0) {
     printInfo();
   } else if (strcmp(line, "h") == 0) {
-    LOGLN("Haptic alert test");
-    startHapticAlert();
+    LOGLN(hapticFound ? "Haptic test: 2 reps left (two short), 1 rep left (one long), stop (three firm)"
+                      : "Haptic test: no DRV2605L found, nothing to buzz");
+    playPattern(cues::TEST_PATTERN);
   }
 }
 
