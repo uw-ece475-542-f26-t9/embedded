@@ -19,6 +19,10 @@
 //   EMG rails    under 0.1% of readings at the ADC limits (a loose RAW wire
 //                slams between them)
 //   EMG flex     squeezing raises EMG RMS at least 5x over relaxed
+//   Battery      A1 (the 100k / 100k divider) reads the battery at 3.3-4.5 V;
+//                under 2.5 V the switch is off or the A1 wire / R1 is open,
+//                over 4.5 V R2 is. Under 3.3 V it's low (CHECK): the wearable
+//                firmware turns the power off there
 //   BLE          the app is connected (optional)
 //
 // Commands (send in the Serial Monitor):
@@ -41,7 +45,9 @@
 // firmware's calibrated numbers.
 //
 // Pins match the wearable firmware: EMG (MyoWare RAW) on A0 (GPIO 1);
-// MPU-6050 and DRV2605L on SDA D4 (GPIO 5) and SCL D5 (GPIO 6).
+// MPU-6050 and DRV2605L on SDA D4 (GPIO 5) and SCL D5 (GPIO 6); the battery
+// sense divider on A1 (GPIO 2). (D3, the power switch's OFF input, is left
+// alone: the switch's own pull-down keeps the power on.)
 
 #include <Arduino.h>
 #include <BLEDevice.h>
@@ -61,6 +67,7 @@
 constexpr int EMG_PIN = 1;  // XIAO A0 / D0
 constexpr int SDA_PIN = 5;  // XIAO D4
 constexpr int SCL_PIN = 6;  // XIAO D5
+constexpr int BATTERY_PIN = 2;  // XIAO A1: the battery through a 100k / 100k divider
 constexpr uint8_t DRV_ADDR = 0x5A;
 
 constexpr uint32_t EMG_PERIOD_US = 500;       // 2 kHz
@@ -76,6 +83,10 @@ constexpr float EMG_LEVEL_MIN_MV = 800;
 constexpr float EMG_LEVEL_MAX_MV = 2400;
 constexpr float EMG_RAILS_MAX = 0.001f;  // fraction of readings
 constexpr float EMG_FLEX_MIN_RATIO = 5;
+constexpr float BATTERY_DIVIDER = 2;       // (R1 + R2) / R2
+constexpr float BATTERY_NONE_MV = 2500;    // under: no battery on the divider
+constexpr float BATTERY_LOW_MV = 3300;     // under: the wearable firmware turns the power off
+constexpr float BATTERY_MAX_MV = 4500;     // over: more than half the battery on A1
 
 // The wearable firmware's alert: 300 ms buzzes, starting 1 s apart.
 constexpr uint8_t HAPTIC_STRENGTH = 20;
@@ -309,6 +320,13 @@ void sampleEmg(uint32_t ms, EmgStats &s) {
   }
 }
 
+// The battery in mV, from the divider on A1 (32 readings averaged).
+float readBatteryMv() {
+  uint32_t sum = 0;
+  for (int i = 0; i < 32; i++) sum += analogReadMilliVolts(BATTERY_PIN);
+  return sum / 32.0f * BATTERY_DIVIDER;
+}
+
 // ---- The guided check ----
 
 void checkBus() {
@@ -462,6 +480,26 @@ void checkEmg() {
          ratio, EMG_FLEX_MIN_RATIO, flexOk ? "" : ": check electrodes, or rerun fully relaxed");
 }
 
+void checkBattery() {
+  Serial.println("\nBattery (sense divider on A1)");
+  float mv = readBatteryMv();
+  // With a computer on USB, the XIAO's charger sets the battery side (charging, or no battery).
+  const char *usb = "";
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+  if (Serial.isPlugged()) usb = " (on USB: the charger's voltage while it charges)";
+#endif
+  if (mv < BATTERY_NONE_MV) {
+    record("Battery", R_FAIL, "%.2f V: switch off or no battery, or the A1 wire / R1 (to the battery) is open", mv / 1000);
+  } else if (mv > BATTERY_MAX_MV) {
+    record("Battery", R_FAIL, "%.2f V: A1 reads more than half the battery: R2 (A1 to GND) open?", mv / 1000);
+  } else if (mv < BATTERY_LOW_MV) {
+    record("Battery", R_CHECK, "%.2f V: low, charge it (the wearable turns itself off under %.1f V)%s", mv / 1000,
+           BATTERY_LOW_MV / 1000, usb);
+  } else {
+    record("Battery", R_PASS, "%.2f V%s", mv / 1000, usb);
+  }
+}
+
 void checkBle() {
   if (connected) {
     record("BLE", R_PASS, "the app is connected");
@@ -478,6 +516,7 @@ void runCheck() {
   checkImu();
   checkHaptic();
   checkEmg();
+  checkBattery();
   checkBle();
 
   Serial.println("\n===== Summary =====");
@@ -528,7 +567,8 @@ void sendSnapshot(uint32_t now) {
     } else {
       Serial.print("imu: missing");
     }
-    Serial.printf(" | haptic: %s%s\n", hapticStatus, connected ? " | [connected]" : "");
+    Serial.printf(" | haptic: %s | battery %.2f V%s\n", hapticStatus, readBatteryMv() / 1000,
+                  connected ? " | [connected]" : "");
     if (sent % (10 * 1000 / SNAPSHOT_PERIOD_MS) == 0) {
       Serial.println("(s to stop, c to run the hardware check, ? for commands)");
     }
