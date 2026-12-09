@@ -6,8 +6,10 @@
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
 #include <Preferences.h>
+#include <esp_sleep.h>
 #include <new>
 
+#include "battery.h"
 #include "capture.h"
 #include "emg_adc.h"
 #include "fatigue_pipeline.h"
@@ -37,12 +39,15 @@
 #define REP_CHAR_UUID      "65719722-b91f-43b3-adbc-7c455a80c50c"
 #define CONTROL_CHAR_UUID  "6ea4a8f9-f607-48e5-9fee-31dd5c8f10e9"
 #define LIFT_CHAR_UUID     "d1cb6c95-991f-4973-8bdf-d257c69b0c1c"
+#define BATTERY_CHAR_UUID  "45355fed-a1e1-4bd6-b0ea-e630d8626fb2"
 
 #ifndef EMG_PIN
 #define EMG_PIN            1    // XIAO A0 / D0 (the dev kit used in sensor testing had RAW on GPIO 4)
 #endif
 #define IMU_SDA_PIN        5    // XIAO D4, shared with DRV2605L
 #define IMU_SCL_PIN        6    // XIAO D5, shared with DRV2605L
+#define BATTERY_PIN        2    // XIAO A1 / D1: the battery sense divider's midpoint (wire W15)
+#define POWER_OFF_PIN      4    // XIAO D3: the Pololu switch's OFF input (wire W3); HIGH turns it all off
 #define SNAPSHOT_PERIOD_MS 100  // EMG: 10 snapshots/s
 #define IMU_PERIOD_MS      20   // IMU: 50 Hz
 
@@ -56,6 +61,7 @@ BLECharacteristic *emgChar;
 BLECharacteristic *repChar;
 BLECharacteristic *controlChar;
 BLECharacteristic *liftChar;
+BLECharacteristic *batteryChar;
 volatile bool connected = false;
 
 // ---- Exercise state
@@ -596,6 +602,110 @@ void updateHaptic(uint32_t now) {
   }
 }
 
+// ---- Battery and power off ----
+
+// The battery is read on A1 (battery.h has the circuit, the thresholds and the % curve), but only
+// while the board idles. A1 is on ADC1, as the EMG is, and while the EMG's DMA samples it holds ADC1:
+// a one-shot read fails then, and pausing the DMA for one would put a gap in the EMG the model sees.
+// Idle readings are also the better ones, with the battery lightly loaded. Between sets the board
+// idles (the app's End set, or 5 minutes without a lift), so the level is never older than a set.
+// Capture mode never idles: it reads once, at boot (the lab kit runs it from a laptop's USB anyway).
+constexpr uint32_t BATTERY_PERIOD_MS = 5000;
+constexpr int BATTERY_SAMPLES = 32;               // averaged per reading
+constexpr uint32_t OFF_COMMAND_DELAY_MS = 10000;  // the off command waits this long: time to unplug USB
+constexpr uint64_t OFF_RETRY_S = 60;              // still on after the switch turned off: sleep this long
+
+battery::Monitor batteryMonitor;
+uint32_t batteryReadMs = 0;  // when the last good reading was taken
+uint32_t lastBatteryTryMs = 0;
+bool poweringOff = false;
+bool offPending = false;
+uint32_t offRequestedMs = 0;
+
+// A computer on the USB port (it sends USB frames; a charger or power bank doesn't). The board runs
+// from USB then, so it never turns itself off for a low battery.
+bool usbHost() {
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+  return Serial.isPlugged();
+#else
+  return false;
+#endif
+}
+
+// Battery mV from the divider on A1, BATTERY_SAMPLES one-shot readings averaged (C3 on the midpoint
+// keeps them steady). Reads ~0 if the EMG's DMA holds the ADC: battery::Monitor ignores that.
+float readBatteryMv() {
+  uint32_t sum = 0;
+  for (int i = 0; i < BATTERY_SAMPLES; i++) sum += analogReadMilliVolts(BATTERY_PIN);
+  return (float)sum / BATTERY_SAMPLES * battery::DIVIDER;
+}
+
+// The battery for the app, 8 bytes, little-endian:
+//   [0..3] u32 when it was read (ms since boot; only while idle, so it can be a set old)
+//   [4..5] u16 battery voltage, smoothed (mV), 0 until the first reading
+//   [6]    u8  charge estimate 0-100 % (battery.h), 0xFF until the first reading
+//   [7]    u8  flags: bit 0 low (10 % or under), bit 1 a computer is on USB (the level reads the
+//              charger, and the board won't turn itself off), bit 2 turning the power off now (the
+//              last packet before the board goes quiet)
+void sendBattery() {
+  uint8_t pkt[8];
+  putU32(pkt, batteryReadMs);
+  putU16(pkt + 4, batteryMonitor.mv());
+  pkt[6] = batteryMonitor.percent();
+  pkt[7] = batteryMonitor.flags() | (poweringOff ? battery::FLAG_OFF : 0);
+  batteryChar->setValue(pkt, sizeof(pkt));
+  if (connected) batteryChar->notify();
+}
+
+void readBattery() {
+  if (batteryMonitor.add(readBatteryMv(), usbHost())) batteryReadMs = millis();
+}
+
+// Turns the whole wearable off: D3 drives the Pololu switch's OFF input, which cuts the battery from
+// everything. Returns only if the board is still running from a computer's USB port.
+void powerOff(const char *why) {
+  LOGF("Turning the power off: %s\n", why);
+  stopExercise(why);
+  poweringOff = true;
+  sendBattery();  // tells the app why the board is about to go quiet
+  delay(500);     // for the notification to go out
+  digitalWrite(POWER_OFF_PIN, HIGH);
+  delay(1000);
+
+  // Still running: USB is powering the board, which the switch doesn't feed.
+  digitalWrite(POWER_OFF_PIN, LOW);
+  poweringOff = false;
+  if (usbHost()) {
+    LOGLN("Still on: USB powers the board. The switch is off now (its button turns it back on); "
+          "unplug USB to see the board go off");
+    sendBattery();
+    return;
+  }
+  // No computer: a USB charger, or the switch didn't turn off (check the D3 -> OFF wire, W3). Sleep
+  // rather than keep running the battery down, and look again in a while (waking restarts the board).
+  LOGF("Still on with no computer on USB (a charger, or the D3 -> OFF wire): sleeping %u s\n", (unsigned)OFF_RETRY_S);
+  esp_sleep_enable_timer_wakeup(OFF_RETRY_S * 1000000ULL);
+  esp_deep_sleep_start();
+}
+
+// A reading every BATTERY_PERIOD_MS while idle (not during a buzz: the motor pulls the battery down),
+// and the power off once battery.h says so.
+void updateBattery(uint32_t now) {
+  if (offPending && now - offRequestedMs >= OFF_COMMAND_DELAY_MS) {
+    offPending = false;
+    powerOff("the off command");
+  }
+  if (now - lastBatteryTryMs < BATTERY_PERIOD_MS || (emgFound && !emgAdc.isPaused()) || hapticSteps) return;
+  lastBatteryTryMs = now;
+  const bool wasLow = batteryMonitor.low();
+  readBattery();
+  if (batteryMonitor.low() && !wasLow) {
+    LOGF("Battery low: %.2f V, about %u%%. Charge it soon\n", batteryMonitor.mv() / 1000.0f, batteryMonitor.percent());
+  }
+  sendBattery();
+  if (batteryMonitor.shutdownDue()) powerOff("battery low");
+}
+
 // ---- Info and serial commands ----
 
 void printInfo() {
@@ -616,11 +726,21 @@ void printInfo() {
          pipeline->hangKnown() ? "found" : "not found yet", pipeline->overflowed() ? ", SOMETHING OVERFLOWED" : "");
   }
   LOGF("  state: %s\n", exercising ? "exercising" : "idle (the app's Start, or n, wakes it)");
+  if (batteryMonitor.known()) {
+    LOGF("  battery: %.2f V, about %u%%%s%s, read %lu s ago (only while idle). Turns the power off under %.2f V\n",
+         batteryMonitor.mv() / 1000.0f, batteryMonitor.percent(), batteryMonitor.low() ? ", LOW" : "",
+         usbHost() ? ", on USB (reads the charger; never turns off)" : "", (unsigned long)((millis() - batteryReadMs) / 1000),
+         battery::SHUTDOWN_MV / 1000.0f);
+  } else {
+    LOGF("  battery: no reading in %.1f-%.1f V on A1 x2 (check the A1 wire, R1 and R2, and the switch)\n",
+         battery::MIN_VALID_MV / 1000.0f, battery::MAX_VALID_MV / 1000.0f);
+  }
   LOGF("  sensors: EMG %s, IMU %s, haptic %s. Free: %u KB RAM, %u KB PSRAM\n", emgFound ? "ok" : "missing",
        imuFound ? "ok" : "missing", hapticFound ? "ok" : "missing", (unsigned)(ESP.getFreeHeap() / 1024),
        (unsigned)(ESP.getFreePsram() / 1024));
   LOGLN("  serial commands (then Enter): i = this info, h = play the three haptic cues, n = start exercising (a new set),");
-  LOGLN("                                e = end the set and idle, CAL1 ... = the lab kit's calibration line");
+  LOGLN("                                e = end the set and idle, off = turn the power off in 10 s (unplug USB to see it),");
+  LOGLN("                                CAL1 ... = the lab kit's calibration line");
 }
 
 // The person's rest calibration, from the lab kit (one CAL1 line), kept across reboots.
@@ -645,7 +765,7 @@ void loadCalibration() {
 }
 
 // Commands come as text lines (the calibration line is ~3.7 KB). Capture mode: "RATE <hz>", "SET",
-// "END", "CAL1 ...". Otherwise also i / h / n / e.
+// "END", "CAL1 ...". Otherwise also i / h / n / e / off.
 void handleLine(const char *line, size_t n) {
   if (n > 5 && strncmp(line, "CAL1 ", 5) == 0) {
     calibrate(line, n);
@@ -659,6 +779,10 @@ void handleLine(const char *line, size_t n) {
   } else if (strcmp(line, "END") == 0 || strcmp(line, "e") == 0) {
     stopExercise("set ended");
     LOGLN("Set ended");
+  } else if (strcmp(line, "off") == 0) {
+    offPending = true;
+    offRequestedMs = millis();
+    LOGF("Turning the power off in %u s: unplug USB now to see the board go off\n", (unsigned)(OFF_COMMAND_DELAY_MS / 1000));
   } else if (strcmp(line, "i") == 0) {
     printInfo();
   } else if (strcmp(line, "h") == 0) {
@@ -709,6 +833,12 @@ void setup() {
   Serial.begin(115200);
 #endif
 
+  // The Pololu switch's OFF input: low keeps the power on (the switch's own pull-down holds it there
+  // until now).
+  pinMode(POWER_OFF_PIN, OUTPUT);
+  digitalWrite(POWER_OFF_PIN, LOW);
+  readBattery();  // now, while ADC1 is free: the EMG's DMA takes it next
+
   emgFound = emgAdc.begin(EMG_PIN);
   if (!emgFound) LOGLN("EMG ADC failed to start. Is EMG_PIN an ADC pin?");
 
@@ -739,7 +869,7 @@ void setup() {
   BLEServer *server = BLEDevice::createServer();
   server->setCallbacks(new ServerCallbacks());
 
-  // 5 characteristics at up to 3 handles each, plus the service: more than the library's default 15.
+  // 6 characteristics at up to 3 handles each, plus the service: more than the library's default 15.
   BLEService *service = server->createService(BLEUUID(SERVICE_UUID), 32);
   imuChar = service->createCharacteristic(
       IMU_CHAR_UUID, BLECharacteristic::PROPERTY_NOTIFY);
@@ -756,6 +886,9 @@ void setup() {
   controlChar->setCallbacks(new ControlCallbacks());
   liftChar = service->createCharacteristic(
       LIFT_CHAR_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  batteryChar = service->createCharacteristic(
+      BATTERY_CHAR_UUID,
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
 
   service->start();
@@ -777,6 +910,7 @@ void setup() {
 #endif
   sendState();
   sendReps(millis());
+  sendBattery();
 
   BLEAdvertising *adv = BLEDevice::getAdvertising();
   adv->addServiceUUID(SERVICE_UUID);
@@ -785,7 +919,7 @@ void setup() {
 
   printInfo();
   LOGLN("Advertising as " DEVICE_NAME);
-  lastSendMs = lastImuMs = lastStatusMs = millis();
+  lastSendMs = lastImuMs = lastStatusMs = lastBatteryTryMs = millis();
   startHapticPulse();  // one buzz: powered on and advertising
 }
 
@@ -802,13 +936,20 @@ void loop() {
   }
   readCommands();
   updateHaptic(millis());
+  updateBattery(millis());  // reads only while idle
 
   if (!exercising) {
     // Idle: nothing to sample. Sleeping in delay() lets the CPU halt between BLE events.
     static uint32_t lastIdleLogMs = 0;
     if (millis() - lastIdleLogMs >= 10000) {
       lastIdleLogMs = millis();
-      LOGF("t=%lu idle, waiting for the app's Start%s\n", millis(), connected ? " [connected]" : "");
+      LOGF("t=%lu idle, battery ", millis());
+      if (batteryMonitor.known()) {
+        LOGF("%.2f V (about %u%%)", batteryMonitor.mv() / 1000.0f, batteryMonitor.percent());
+      } else {
+        LOGF("not read");
+      }
+      LOGF(", waiting for the app's Start%s\n", connected ? " [connected]" : "");
     }
     delay(20);
     return;

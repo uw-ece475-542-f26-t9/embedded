@@ -43,9 +43,22 @@ Open `firmware/fatigue_sensor/fatigue_sensor.ino` in the Arduino IDE with the
   of each lift for the app (top angle, peak speed, EMG RMS, and vs the first 3 lifts: EMG middle
   frequency, loudness, speed loss, top-angle change, tremor; EMG usable / dead). Layout in the
   comment above `sendLift()`.
+- **Battery and power off** (`battery.h`). A1 reads the battery through the 100k / 100k divider every
+  5 s while the board idles. During a set the EMG's DMA holds the ADC, so there are no readings then;
+  capture mode reads once, at boot. After 3 readings in a row under 3.3 V, the board turns its own power
+  off: D3 drives the Pololu switch's OFF input, and the switch's button turns it back on. It never does
+  this with a computer on USB.
+- **Battery characteristic** (`45355fed-a1e1-4bd6-b0ea-e630d8626fb2`, read / notify, 8 bytes,
+  little-endian). Sent after each reading: u32 time of the reading (ms since boot), u16 battery mV
+  (smoothed, 0 before the first reading), u8 charge estimate 0-100 % (`0xFF` unknown; 0 % is the 3.3 V
+  cut-off), u8 flags (bit 0 low: 10 % or under; bit 1 a computer is on USB, so the level is the
+  charger's; bit 2 turning off now: the last packet). The % comes from a typical LiPo voltage curve, so
+  it's approximate, most of all in the flat middle, where 3.75-3.91 V covers 25-65 %.
+  `tools/host_test/battery_check.cpp` checks the curve and the power-off rule.
 - **Serial monitor** (115200): a status line every second while exercising (every 10 s while idle),
-  a line per lift, and commands (then Enter): `i` model and sensor info, `h` play the three haptic cues,
-  `n` start exercising (a new set), `e` end the set and idle.
+  a line per lift, and commands (then Enter): `i` model, sensor and battery info, `h` play the three
+  haptic cues, `n` start exercising (a new set), `e` end the set and idle, `off` turn the power off in
+  10 s (unplug USB in that time to see it go off: tests the D3 → OFF wire).
 
 ## On-device fatigue model (model v1)
 
