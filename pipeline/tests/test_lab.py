@@ -661,3 +661,14 @@ def test_rest_calibration_is_saved_and_sent_to_the_board_as_one_checked_line(sim
     assert int(crc, 16) == crc16(body.encode())
     fields = body.split()
     assert float(fields[1]) == pytest.approx(cal["noise_mv"]) and int(fields[2]) == len(cal["lines_hz"])
+
+
+def test_a_redo_never_overwrites_the_earlier_recording(tmp_path):
+    ses = Session("P01", CFG, recorder=None, sound=Quiet(), data_dir=tmp_path)
+    for k in (1, 2):
+        (tmp_path / "P01_set3.bin").write_bytes(b"take %d" % k)
+        (tmp_path / "P01_set3.json").write_text("{}")
+        assert ses.keep_attempt("set3") == f"P01_set3_attempt{k}"
+    assert (tmp_path / "P01_set3_attempt1.bin").read_bytes() == b"take 1"
+    assert (tmp_path / "P01_set3_attempt2.bin").read_bytes() == b"take 2"
+    assert not (tmp_path / "P01_set3.bin").exists() and ses.keep_attempt("set3") is None

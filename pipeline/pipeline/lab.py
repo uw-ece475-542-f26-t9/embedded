@@ -736,6 +736,22 @@ class Session:
                          ).strip().lower() == "skip":
                 return False
 
+    def keep_attempt(self, step: str) -> str | None:
+        """Before a redo: move the recording that's there to <step>_attempt1, 2, ... so a redo never overwrites
+        it (2026-12-08: P01's set 3 was lost to a redo). Returns the name it was kept under."""
+        if not self.path(step).exists():
+            return None
+        k = 1
+        while self.dir.joinpath(f"{self.p}_{step}_attempt{k}.bin").exists():
+            k += 1
+        name = f"{self.p}_{step}_attempt{k}"
+        for ext in (".bin", ".json"):
+            src = self.path(step).with_suffix(ext)
+            if src.exists():
+                src.rename(self.dir / f"{name}{ext}")
+        print(f"  (the earlier recording is kept as {name})")
+        return name
+
     def keep_pull(self, step: str) -> str:
         """The operator decides on the spot: keep, redo (pulls before set 1 only: after a set the drop is
         the point, so a redo later wouldn't measure it), or x = doesn't count (noted in the .json).
@@ -804,6 +820,7 @@ class Session:
             while not result["ok"]:
                 if self.wait(f"  {step} has problems. Enter = redo it, or type 'keep' to keep it: ").strip() == "keep":
                     break
+                self.keep_attempt(step)
                 result = self.run(step)
                 self.report(result)
             if step == "rest":
@@ -814,6 +831,7 @@ class Session:
                 while self.keep_pull(step) == "redo":
                     self.countdown(self.c["pull_rest_s"], self.end_host[step], f"rest before redoing {step}")
                     self.wait(f"\n[{self.p}] redo: {step}. Press Enter to start. ")
+                    self.keep_attempt(step)
                     self.report(self.run(step))
                     self.end_host[step] = time.time()
                     self.ask_force(step)
@@ -836,6 +854,7 @@ def main(steps: list[str] | None = None, what: str = "the session") -> None:
     ap.add_argument("--port")
     ap.add_argument("--quiet", action="store_true", help="no sounds")
     ap.add_argument("--config")
+    ap.add_argument("--data-dir", help="where recordings go (default: recordings/); redo sessions use their own folder")
     args = ap.parse_args()
     cfg = load_config(args.config)
     sound = Sound(cfg, enabled=not args.quiet)
@@ -848,7 +867,7 @@ def main(steps: list[str] | None = None, what: str = "the session") -> None:
     rec = Recorder(port, cfg, sound)
     rec.enter = EnterKey()
     try:
-        Session(args.participant, cfg, rec, sound, weight_lb=args.weight_lb,
+        Session(args.participant, cfg, rec, sound, weight_lb=args.weight_lb, data_dir=args.data_dir,
                 wait=rec.enter.wait).walk(args.only, steps or MAIN_STEPS)
         print(f"\n  {what} done.")
     except KeyboardInterrupt:   # outside a recording (a prompt or a rest counter): nothing to save
