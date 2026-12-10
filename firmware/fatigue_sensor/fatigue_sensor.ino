@@ -32,7 +32,7 @@
 #define LOGLN(...) Serial.println(__VA_ARGS__)
 #endif
 
-#define DEVICE_NAME        "Team9-Fatigue-Sensor"
+#define DEVICE_NAME        "Hercules Fatigue Monitor"
 #define SERVICE_UUID       "7fc2f476-4996-49df-b915-54e84d61fedb"
 #define IMU_CHAR_UUID      "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 #define EMG_CHAR_UUID      "53e27fb3-6de1-4f27-8303-d663c79b818b"
